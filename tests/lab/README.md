@@ -13,7 +13,7 @@ The lab is shared by `nfs-rs`, `data-mover-rs`, and `terrasync-rs`.
 | Legacy NetApp secondary LIF | — | 10.128.56.161 | retired; historical endpoint, not proof of DS routing |
 | OTS pNFS MDS LIF | — | 10.30.3.154 | ONTAP; pNFS advertised (verified 2026-11-24); dedicated export `/nfsrs_pnfs_a`; data network unreachable from the runner, reached through 10.128.134.90 -> 10.128.135.141 |
 | OTS pNFS DS LIF | — | 10.30.3.155 | ONTAP; pNFS advertised (verified 2026-11-24); dedicated export `/nfsrs_pnfs_b` |
-| DXN NFSv4.0 | — | 10.131.7.201 | NFSv4.0 export `/jay_nfs` |
+| DXN NFSv4.0 | — | 10.131.7.201 | Nightly NFSv4.0 export `/nfsrs_nightly` (10 GiB quota); `/jay_nfs` is a separate historical shared fixture |
 
 The FAS2750 fixture is a new environment; historical `lizy` performance baselines
 are not comparable. The two `nfs-rs-small.bin` and `nfs-rs-large.bin` files on
@@ -50,7 +50,7 @@ physical cluster. Its single-file multi-DS and concurrent READ packet evidence
 is supplemental validation, not a replacement for the legacy environment's
 accepted performance baselines or an automated physical fault test.
 
-The DXN baseline uses `10.131.7.201:/jay_nfs` with an exact NFSv4.0 client URL.
+Nightly uses `10.131.7.201:/nfsrs_nightly` with an exact NFSv4.0 client URL. Other workflows retain the historical `/jay_nfs` default.
 Nightly fails closed if TCP/2049 is unavailable, then exercises server I/O
 limits, writable namespace and metadata semantics, chunked read/write/commit,
 and concurrent I/O through one OPEN state. NetApp-specific dual-LIF,

@@ -23,6 +23,7 @@ jobs:
       RUN_ID: nightly-${{ github.run_id }}-${{ github.run_attempt }}
       LAB_PNFS_MDS_DATA: 10.128.61.102
       LAB_PNFS_DS_DATA: 10.128.61.103
+      LAB_DXN_V40_EXPORT: /nfsrs_nightly
       NFS_RS_LAB_V40_LIF_A: 10.128.61.102
       NFS_RS_LAB_V40_LIF_B: 10.128.61.103
       NFS_RS_LAB_V40_SVM: usmp_test
