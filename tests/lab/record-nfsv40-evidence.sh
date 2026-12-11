@@ -38,6 +38,12 @@ if [[ "$expected_outcome" == EXCEPTION && "$exit_code" == 0 ]]; then
   outcome=EXCEPTION
 fi
 reason="${NFS_RS_LAB_V40_OUTCOME_REASON:-}"
+# Ordinary I/O can pass without a delegation, but no callback fault was proven.
+if [[ "$name" == callback-fault && "$exit_code" == 0 ]] &&
+   grep -q 'NFS40_CALLBACK_FAULT_OUTCOME=SKIP_NOT_GRANTED' "$output/$name.log"; then
+  outcome=EXCEPTION
+  reason="NFSv4.0 delegation not granted on at least one LIF; callback recall unverified"
+fi
 log_sha256="$(sha256sum "$output/$name.log" | cut -d' ' -f1)"
 
 EVIDENCE_NAME="$name" STARTED_AT_UTC="$started_at_utc" \
