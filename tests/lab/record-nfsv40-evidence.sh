@@ -43,7 +43,7 @@ log_sha256="$(sha256sum "$output/$name.log" | cut -d' ' -f1)"
 EVIDENCE_NAME="$name" STARTED_AT_UTC="$started_at_utc" \
 FINISHED_AT_UTC="$finished_at_utc" OUTCOME="$outcome" EXIT_CODE="$exit_code" \
 LOG_SHA256="$log_sha256" RUN_ID="$run_id" COMMIT="$commit" \
-LIF_A="$lif_a" LIF_B="$lif_b" EXPORT_PATH="$export_path" \
+LIF_A="$lif_a" LIF_B="$lif_b" EXPORT_PATH="$export_path" SVM="${NFS_RS_LAB_V40_SVM:-lizy}" \
 REASON="$reason" FAULT_SCOPE="$fault_scope" \
 python3 - "$output/$name.json" "$@" <<'PY'
 import json
@@ -57,7 +57,7 @@ document = {
     "commit": os.environ["COMMIT"],
     "topology": {
         "server": "FAS2750",
-        "svm": "lizy",
+        "svm": os.environ["SVM"],
         "export": os.environ["EXPORT_PATH"],
         "lifs": [os.environ["LIF_A"], os.environ["LIF_B"]],
         "protocol": "4.0",

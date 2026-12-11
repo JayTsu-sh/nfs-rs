@@ -8,11 +8,17 @@ The lab is shared by `nfs-rs`, `data-mover-rs`, and `terrasync-rs`.
 | Source | 10.131.9.12 | 10.10.1.12 | NFSv3, NFSv4.0, NFSv4.1, RustFS |
 | Destination | 10.131.9.13 | 10.10.1.13 | NFSv3, NFSv4.0, NFSv4.1, RustFS |
 | Worker | 10.131.9.14 | 10.10.1.14 | RustFS, fault injection |
-| Legacy NetApp primary LIF | 10.128.61.20 (management) | 10.128.56.160 | ONTAP 9.19.1, SVM `Test-y`; pNFS unsupported; retired from the benchmark suite (stable mount-latency drift since August 2025); interim physical target for the runner-side NFSv4.1 compatibility, channel-limit, and pNFS-client E2E steps |
-| Legacy NetApp secondary LIF | — | 10.128.56.161 | Independent NFSv4.1 data LIF; not proof of DS routing |
+| FAS2750 nightly LIFs | 10.128.58.40 | 10.128.61.102, 10.128.61.103 | SVM `usmp_test`; dedicated `/nfsrs_v40_test`, `/nfsrs_pnfs_a`, `/nfsrs_pnfs_b`; NFSv4 ACL and delegation enabled, pNFS disabled; nightly runner `10.131.9.11` and controller `10.131.9.10` only |
+| Legacy NetApp primary LIF | 10.128.61.20 (management) | 10.128.56.160 | retired; SVM `Test-y` no longer available |
+| Legacy NetApp secondary LIF | — | 10.128.56.161 | retired; historical endpoint, not proof of DS routing |
 | OTS pNFS MDS LIF | — | 10.30.3.154 | ONTAP; pNFS advertised (verified 2026-11-24); dedicated export `/nfsrs_pnfs_a`; data network unreachable from the runner, reached through 10.128.134.90 -> 10.128.135.141 |
 | OTS pNFS DS LIF | — | 10.30.3.155 | ONTAP; pNFS advertised (verified 2026-11-24); dedicated export `/nfsrs_pnfs_b` |
 | DXN NFSv4.0 | — | 10.131.7.201 | NFSv4.0 export `/jay_nfs` |
+
+The FAS2750 fixture is a new environment; historical `lizy` performance baselines
+are not comparable. The two `nfs-rs-small.bin` and `nfs-rs-large.bin` files on
+`/nfsrs_v40_test` are persistent test fixtures. The runner's installed
+`nfsrs-lab-v40-fault` helper must include the new LIFs before running faults.
 
 Every run must call `prepare-run.sh` with a unique `nightly-*` or `release-*`
 identifier and call `cleanup-run.sh` from an `always()` step.
@@ -20,16 +26,16 @@ identifier and call `cleanup-run.sh` from an `always()` step.
 Management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
 Credentials are provisioned on the self-hosted runner and must not be committed.
 
-The NetApp baseline uses `/nfsrs_pnfs_a` and `/nfsrs_pnfs_b`, both dedicated
+The nightly NetApp fixture uses `/nfsrs_pnfs_a` and `/nfsrs_pnfs_b`, both dedicated
 NFSv4-only FlexGroup exports. `run-netapp-v41-e2e.sh` first runs the ordinary
 NFSv4.1 compatibility suite against both exports without requiring pNFS path
-evidence. `run-pnfs-e2e.sh` then mounts the second export through the `.160`
+evidence. `run-pnfs-e2e.sh` then mounts the second export through the `.102`
 LIF, performs an 8 MiB+ multi-chunk write through `nfs-rs`, closes/reopens and
 checks the full payload, and verifies sparse files. By default it also requires
-a new established connection to the `.161` DS LIF; a preexisting connection is
+a new established connection to the `.103` data LIF; a preexisting connection is
 not sufficient. Missing or failed connection-observation tools fail closed.
 
-The legacy physical cluster does not support pNFS: both `nfs-rs` and Linux
+The previous legacy physical cluster did not support pNFS: both `nfs-rs` and Linux
 returned `NFS4ERR_LAYOUTUNAVAILABLE` for the same file's LAYOUTGET while ordinary
 NFSv4.1 read/write verification succeeded. Release and nightly explicitly set
 `LAB_PNFS_REQUIRE_INDEPENDENT_DS=0` for this environment only. This accepts

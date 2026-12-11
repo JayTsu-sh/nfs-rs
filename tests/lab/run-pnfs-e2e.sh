@@ -93,6 +93,11 @@ cat "$test_log"
 timeout 300 cargo test --locked --test lab_e2e \
   nfs_v41_pnfs_multifile_sparse_io -- --ignored --nocapture
 
+if [[ "${LAB_PNFS_EXPECT_DISABLED:-0}" == 1 && "$independent_ds_observed" == true ]]; then
+  echo "BLOCKED_CAPABILITY(netapp-pnfs-observation): unexpected DS connection while pNFS is disabled" >&2
+  exit 1
+fi
+
 if [[ "$independent_ds_observed" == false && "$require_independent_ds" == 1 ]]; then
   echo "BLOCKED_CAPABILITY(netapp-pnfs-independent-ds): no new $LAB_PNFS_DS_DATA:2049 connection" >&2
   exit 1
