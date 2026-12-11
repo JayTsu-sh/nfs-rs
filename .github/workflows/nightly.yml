@@ -23,17 +23,6 @@ jobs:
       RUN_ID: nightly-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v5
-      - name: Allocate unique NFSv4.0 evidence directory
-        run: echo "NFS_RS_LAB_V40_EVIDENCE_DIR=$RUNNER_TEMP/nfsv40-evidence-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_ENV"
-      - run: tests/lab/health-check.sh
-      - name: Collect read-only lab capability report
-        run: tests/lab/capability-report.sh "$RUNNER_TEMP/nfs41-capabilities"
-      - name: Upload lab capability report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nfs41-lab-capabilities-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/nfs41-capabilities
       - name: Discover persisted Rust toolchain
         run: |
           toolchain_bin=""
@@ -52,6 +41,17 @@ jobs:
           fi
           echo "$toolchain_bin" >> "$GITHUB_PATH"
           echo "using pre-provisioned toolchain at $toolchain_bin"
+      - name: Allocate unique NFSv4.0 evidence directory
+        run: echo "NFS_RS_LAB_V40_EVIDENCE_DIR=$RUNNER_TEMP/nfsv40-evidence-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_ENV"
+      - run: tests/lab/health-check.sh
+      - name: Collect read-only lab capability report
+        run: tests/lab/capability-report.sh "$RUNNER_TEMP/nfs41-capabilities"
+      - name: Upload lab capability report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nfs41-lab-capabilities-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nfs41-capabilities
       - name: Use pre-provisioned Rust 1.95.0
         run: |
           rustc --version | grep -q '^rustc 1\.95\.0 '
