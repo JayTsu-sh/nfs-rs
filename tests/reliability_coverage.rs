@@ -595,6 +595,8 @@ fn netapp_v40_lease_fault_is_destination_scoped_and_restored() {
         "10.131.9.11",
         "10.128.61.200",
         "10.128.61.201",
+        "10.128.61.102",
+        "10.128.61.103",
         "tcp dport 2049 drop",
         "^(nightly|release)-",
     ] {

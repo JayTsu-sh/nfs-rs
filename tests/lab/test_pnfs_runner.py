@@ -11,7 +11,7 @@ RUNNER = Path(__file__).with_name("run-pnfs-e2e.sh")
 
 
 class PnfsRunnerTests(unittest.TestCase):
-    def run_gate(self, *, policy=None, ds=False, failure=""):
+    def run_gate(self, *, policy=None, ds=False, failure="", expect_disabled=False):
         with tempfile.TemporaryDirectory(prefix="nfsrs-pnfs-gate-") as directory:
             root = Path(directory)
             commands = {
@@ -65,6 +65,8 @@ touch "$FAKE_SS_CALLED"
             )
             if policy is not None:
                 env["LAB_PNFS_REQUIRE_INDEPENDENT_DS"] = policy
+            if expect_disabled:
+                env["LAB_PNFS_EXPECT_DISABLED"] = "1"
             result = subprocess.run(
                 ["bash", str(RUNNER), "release-gate-regression"],
                 env=env, capture_output=True, text=True, timeout=15,
@@ -102,6 +104,12 @@ touch "$FAKE_SS_CALLED"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("NFSv4.1 integrity: PASS", evidence["summary"])
                 self.assertNotIn("independent_ds_observed=", evidence["outputs"])
+
+    def test_disabled_pnfs_rejects_unrelated_new_connection(self):
+        result, evidence = self.run_gate(policy="0", ds=True, expect_disabled=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("BLOCKED_CAPABILITY(netapp-pnfs-observation)", result.stderr)
+        self.assertNotIn("independent_ds_observed=", evidence["outputs"])
 
     def test_invalid_policy_fails_closed(self):
         result, evidence = self.run_gate(policy="optional")

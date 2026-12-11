@@ -36,7 +36,7 @@ done
 }
 
 RUN_ID="$run_id" COMMIT="$commit" LIF_A="$lif_a" LIF_B="$lif_b" \
-EXPORT_PATH="$export_path" python3 - "$output" "${required[@]}" <<'PY'
+EXPORT_PATH="$export_path" SVM="${NFS_RS_LAB_V40_SVM:-lizy}" python3 - "$output" "${required[@]}" <<'PY'
 import datetime
 import hashlib
 import json
@@ -50,13 +50,20 @@ now = datetime.datetime.now(datetime.timezone.utc)
 records = []
 for name in sys.argv[2:]:
     record = json.loads((root / f"{name}.json").read_text(encoding="utf-8"))
-    expected = "EXCEPTION" if name == "grace-reclaim" else "PASS"
-    if record.get("outcome") != expected or record.get("exit_code") != 0:
+    expected = {"EXCEPTION"} if name == "grace-reclaim" else {"PASS"}
+    if name == "callback-fault":
+        expected.add("EXCEPTION")
+    if record.get("outcome") not in expected or record.get("exit_code") != 0:
         raise SystemExit(f"NFSv4.0 evidence has invalid typed outcome: {name}")
+    if record.get("outcome") == "EXCEPTION" and not record.get("reason"):
+        raise SystemExit(f"NFSv4.0 exception lacks a reason: {name}")
+    if name == "callback-fault" and record.get("outcome") == "EXCEPTION":
+        if record.get("reason") != "NFSv4.0 delegation not granted on at least one LIF; callback recall unverified" or "NFS40_CALLBACK_FAULT_OUTCOME=SKIP_NOT_GRANTED" not in (root / f"{name}.log").read_text(encoding="utf-8"):
+            raise SystemExit("NFSv4.0 callback exception lacks delegation evidence")
     if record.get("run_id") != os.environ["RUN_ID"] or record.get("commit") != os.environ["COMMIT"]:
         raise SystemExit(f"stale NFSv4.0 evidence identity: {name}")
     topology = record.get("topology", {})
-    if topology.get("lifs") != [os.environ["LIF_A"], os.environ["LIF_B"]] or topology.get("export") != os.environ["EXPORT_PATH"]:
+    if topology.get("lifs") != [os.environ["LIF_A"], os.environ["LIF_B"]] or topology.get("export") != os.environ["EXPORT_PATH"] or topology.get("svm") != os.environ["SVM"]:
         raise SystemExit(f"NFSv4.0 evidence topology mismatch: {name}")
     started = datetime.datetime.fromisoformat(record["started_at_utc"].replace("Z", "+00:00"))
     finished = datetime.datetime.fromisoformat(record["finished_at_utc"].replace("Z", "+00:00"))
