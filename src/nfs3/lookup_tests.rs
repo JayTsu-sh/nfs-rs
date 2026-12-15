@@ -107,7 +107,6 @@ async fn resolve(path: &[u8], first_reply: FirstReply) -> (Result<ObjRes>, Vec<L
         auth: Auth::new_null(),
         fh: Bytes::from_static(&[0]),
         dir: "/".into(),
-        automatic_readdir: true,
         dircount: 4096,
         maxcount: 4096,
         rsize: 4096,

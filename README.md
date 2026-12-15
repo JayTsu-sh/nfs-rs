@@ -169,10 +169,11 @@ Supported arguments:
   limit at mount time: NFSv3 FSINFO `rtmax`, NFSv4.0 `maxread`, NFSv4.1
   `maxread` bounded by the session's maximum response size, all bounded by the
   client payload ceiling (4 MiB); an NFSv4.0 server without `maxread` keeps 8192. A
-  server may still answer with smaller replies. Under concurrent directory pressure,
-  NFSv3 can reduce automatic READDIRPLUS requests to 224 KiB until capacity
-  returns. The process-wide retained reply budget still applies. All three implemented versions
-  honor an explicit value; v4.1 further bounds the reply by session capacity.
+  server may still answer with smaller replies. All three versions honor an
+  explicit value within client limits. NFSv4.1 also bounds replies by session
+  capacity. Concurrent directory reads keep these request sizes. Names share
+  the underlying response, so memory use grows with the number of live pages
+  across mounts. Release entries promptly or copy names kept long term.
 - `noresvport=<true|false>` — use an ephemeral source port when true. It
   defaults to false.
 

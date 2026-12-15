@@ -391,7 +391,6 @@ async fn mount_on_addr(
         auth: auth.clone(),
         fh,
         dir,
-        automatic_readdir: args.readdir_buffer.is_none(),
         dircount: crate::mount::DEFAULT_READDIR_BUFFER,
         maxcount: crate::mount::DEFAULT_READDIR_BUFFER,
         rsize: 0,
@@ -504,7 +503,6 @@ mod tests {
                     auth: crate::Auth::new_null(),
                     fh: Bytes::from_static(b"root"),
                     dir: "/".into(),
-                    automatic_readdir: true,
                     dircount: 8192,
                     maxcount: 8192,
                     rsize: 4096,
@@ -771,13 +769,9 @@ mod tests {
         assert!(dialer.dialed().is_empty());
     }
 
-    // These two wire tests assert low-pressure limits on a shared process budget.
-    static LIMIT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     #[tokio::test]
-    async fn parallel_readdirplus_fits_the_retained_budget_and_recovers_the_full_limit() {
+    async fn parallel_readdirplus_keeps_negotiated_limits_while_names_remain_live() {
         use futures::future::join_all;
-        let _guard = LIMIT_TEST.lock().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mux = rpc::StreamMux::connect(listener.local_addr().unwrap(), true)
             .await
@@ -787,7 +781,6 @@ mod tests {
             auth: crate::Auth::new_null(),
             fh: Bytes::from_static(b"root"),
             dir: "/".into(),
-            automatic_readdir: true,
             dircount: 1 << 20,
             maxcount: 1 << 20,
             rsize: 1 << 20,
@@ -796,44 +789,47 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut limits = Vec::new();
-            for count in [64, 1] {
-                let mut requests = Vec::new();
-                for _ in 0..count {
-                    let request = read_record(&mut stream).await.unwrap();
-                    let args = &request[request.len() - 8..];
-                    let max = u32::from_be_bytes(args[4..].try_into().unwrap());
-                    assert_eq!(&args[..4], &args[4..]);
-                    limits.push(max);
-                    requests.push(request);
-                }
-                for request in requests {
-                    let mut body = vec![0; 20];
-                    body.extend_from_slice(&1_u32.to_be_bytes()); // EOF
-                    reply(&mut stream, &request, &body).await.unwrap();
-                }
+            let mut requests = Vec::new();
+            for _ in 0..64 {
+                let request = read_record(&mut stream).await.unwrap();
+                let args = &request[request.len() - 8..];
+                limits.push(args.to_vec());
+                requests.push(request);
+            }
+            // 64 retained replies of over 512 KiB cross the old aggregate charge.
+            let mut body = vec![0; 16]; // status, absent attrs, verifier
+            for id in 1..=2048_u64 {
+                body.extend(1_u32.to_be_bytes());
+                body.extend(id.to_be_bytes());
+                crate::nfs4::compound::xdr_opaque(&mut body, format!("{id:0228}").as_bytes());
+                body.extend(id.to_be_bytes());
+                body.extend([0; 8]); // absent attrs and file handle
+            }
+            body.extend(0_u32.to_be_bytes());
+            body.extend(1_u32.to_be_bytes());
+            for request in requests {
+                reply(&mut stream, &request, &body).await.unwrap();
             }
             limits
         });
-        for count in [64, 1] {
-            let pages =
-                join_all((0..count).map(|_| {
-                    mount.readdirplus_page(mount.getfh(), crate::DirectoryCookie::default())
-                }))
-                .await;
-            assert!(
-                pages
-                    .into_iter()
-                    .all(|p| p.is_ok_and(|p| p.entries.is_empty() && p.eof))
+        let pages = join_all(
+            (0..64)
+                .map(|_| mount.readdirplus_page(mount.getfh(), crate::DirectoryCookie::default())),
+        )
+        .await;
+        for args in server.await.unwrap() {
+            assert_eq!(&args[..4], &(1_u32 << 20).to_be_bytes());
+            assert_eq!(&args[4..], &(1_u32 << 20).to_be_bytes());
+        }
+        for page in pages {
+            let page = page.unwrap();
+            assert!(page.eof);
+            assert_eq!(page.entries.len(), 2048);
+            assert_eq!(
+                page.entries[2047].file_name.as_ref(),
+                format!("{:0228}", 2048).as_bytes()
             );
         }
-        let limits = server.await.unwrap();
-        // Charge an extra 4 KiB of server overhead on top of each requested size.
-        let bytes: u64 = limits[..64]
-            .iter()
-            .map(|&n| 2 * (u64::from(n) + 8192))
-            .sum();
-        assert!(bytes <= 64 << 20, "parallel page reservations: {bytes}");
-        assert_eq!(limits[64], 1 << 20);
     }
 
     /// Without `readdir-buffer`, an NFSv3 mount sizes READDIRPLUS `dircount` and `maxcount` from
@@ -841,7 +837,6 @@ mod tests {
     /// `readdir-buffer` is sent as given. Checked on the READDIRPLUS request itself.
     #[tokio::test]
     async fn directory_replies_are_sized_from_fsinfo_rtmax() {
-        let _guard = LIMIT_TEST.lock().await;
         let ceiling = crate::mount::MAX_IO_SIZE;
         for (readdir_buffer, rtmax, expected) in [
             (None, 1 << 20, (1 << 20, 1 << 20)),

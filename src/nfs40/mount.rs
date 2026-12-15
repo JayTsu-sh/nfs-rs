@@ -1446,9 +1446,7 @@ impl Mount40 {
         // would, at the 1.25 MB/s floor the other versions assume.
         let timeout = METADATA_TIMEOUT + Duration::from_secs(u64::from(self.maxcount) / 1_250_000);
         let reply = self.activity_call(request, SAFE_REPLAY, timeout).await?;
-        let reply_size = reply.len();
-        let payload = validate_readdir_payload(decode_readdir_response(reply)?, self.maxcount)?;
-        crate::directory_buffer::retain(payload, reply_size)
+        validate_readdir_payload(decode_readdir_response(reply)?, self.maxcount)
     }
 
     async fn query_fattrs(

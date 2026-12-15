@@ -19,12 +19,10 @@ use super::{
     Mount, READDIRPLUS3args, READDIRPLUS3resok, Result, entryplus3, nfs_fh3, paged_dir_stream,
     post_op_fh3,
 };
-use crate::directory_buffer::automatic_limit;
 use crate::mount::{DirectoryCookie, DirectoryCursor, ReaddirplusPage};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use futures::stream::Stream;
-use tokio::sync::SemaphorePermit;
 
 #[derive(Debug)]
 pub struct ReaddirplusEntry {
@@ -74,7 +72,7 @@ impl Mount {
         dir_fh: Bytes,
         position: DirectoryCookie,
     ) -> Result<ReaddirplusPage> {
-        let (args, _permit) = self.page_request(dir_fh, position.cookie, position.verifier);
+        let args = self.page_request(dir_fh, position.cookie, position.verifier);
         let res = self._readdirplus_page(args).await?;
         into_page(res, position)
     }
@@ -85,32 +83,18 @@ impl Mount {
         cookie: u64,
         cookieverf: [u8; 8],
     ) -> Result<READDIRPLUS3resok> {
-        let (args, _permit) = self.page_request(dir_fh, cookie, cookieverf);
+        let args = self.page_request(dir_fh, cookie, cookieverf);
         self._readdirplus(args).await
     }
 
-    fn page_request(
-        &self,
-        dir_fh: Bytes,
-        cookie: u64,
-        cookieverf: [u8; 8],
-    ) -> (READDIRPLUS3args, Option<SemaphorePermit<'static>>) {
-        // RFC 1813 §3.3.17: size only the next request. The server's cookie
-        // and verifier remain unchanged. Hold the permit through decoding.
-        let (dircount, maxcount, permit) = if self.automatic_readdir {
-            let (limit, permit) = automatic_limit(self.maxcount);
-            (limit, limit, permit)
-        } else {
-            (self.dircount, self.maxcount, None)
-        };
-        let args = READDIRPLUS3args {
+    fn page_request(&self, dir_fh: Bytes, cookie: u64, cookieverf: [u8; 8]) -> READDIRPLUS3args {
+        READDIRPLUS3args {
             dir: nfs_fh3 { data: dir_fh },
             cookie,
             cookieverf,
-            dircount,
-            maxcount,
-        };
-        (args, permit)
+            dircount: self.dircount,
+            maxcount: self.maxcount,
+        }
     }
 }
 

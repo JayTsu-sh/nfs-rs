@@ -335,10 +335,6 @@ macro_rules! nfs3_call {
             match status {
                 nfsstat3::NFS3_OK => {
                     tracing::trace!(proc = stringify!($proc), "NFS3 call succeeded");
-                    if matches!(procedure, NFSProc3::Readdir | NFSProc3::Readdirplus) {
-                        let reply_size = bytes.len();
-                        bytes = crate::directory_buffer::retain(bytes, reply_size)?;
-                    }
                     <$resok>::try_from(&mut bytes)
                         .map_err(|error| classify_sent_nfs3_error(operation_class, context, NfsError::Xdr(error.to_string())))
                 }
@@ -359,7 +355,6 @@ pub struct Mount {
     pub(crate) auth: Auth,
     pub(crate) fh: Bytes,
     pub(crate) dir: Bytes,
-    pub(crate) automatic_readdir: bool,
     pub(crate) dircount: u32,
     pub(crate) maxcount: u32,
     pub(crate) rsize: u32,

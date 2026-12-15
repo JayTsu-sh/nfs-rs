@@ -78,7 +78,6 @@ mod tests {
                 auth: Auth::new_null(),
                 fh: Bytes::from_static(b"link"),
                 dir: "/".into(),
-                automatic_readdir: true,
                 dircount: 4096,
                 maxcount: 4096,
                 rsize: 4096,

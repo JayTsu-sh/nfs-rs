@@ -77,7 +77,6 @@ mod tests {
             auth: crate::rpc::auth::Auth::new_null(),
             dir: Bytes::from_static(b"/"),
             fh: Bytes::new(),
-            automatic_readdir: true,
             dircount: 512,
             maxcount: 4096,
             rsize: 8192,

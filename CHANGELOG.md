@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- Directory replies no longer share a process-wide memory budget. Retaining
+  entries across pages can increase memory usage. Each RPC remains subject
+  to the mount and transport limits.
+
 ## [0.13.2] - 2026-11-25
 
 ### Changed

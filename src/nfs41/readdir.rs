@@ -4,7 +4,7 @@ use bytes::{Buf, Bytes};
 use futures::stream::TryStreamExt as _;
 
 use super::mount::Mount41;
-use crate::directory_buffer::{decode_name, retain};
+use crate::directory_buffer::decode_name;
 use crate::error::{NfsError, Result};
 use crate::mount;
 use crate::nfs4::attrs::{decode_getattr_response, standard_getattr_bitmap};
@@ -158,7 +158,7 @@ impl Mount41 {
                 "READDIR reply exceeds requested maxcount".into(),
             ));
         }
-        let mut data = retain(readdir_op.data.clone(), resp.wire_len)?;
+        let mut data = readdir_op.data.clone();
 
         // READDIR4resok: cookieverf(8) + dirlist4
         if data.remaining() < 8 {
@@ -228,7 +228,7 @@ impl Mount41 {
                 "READDIR reply exceeds requested maxcount".into(),
             ));
         }
-        let mut data = retain(readdir_op.data.clone(), resp.wire_len)?;
+        let mut data = readdir_op.data.clone();
 
         if data.remaining() < 8 {
             return Err(NfsError::Xdr("READDIR cookieverf truncated".to_string()));
