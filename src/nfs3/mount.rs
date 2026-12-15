@@ -391,6 +391,7 @@ async fn mount_on_addr(
         auth: auth.clone(),
         fh,
         dir,
+        automatic_readdir: args.readdir_buffer.is_none(),
         dircount: crate::mount::DEFAULT_READDIR_BUFFER,
         maxcount: crate::mount::DEFAULT_READDIR_BUFFER,
         rsize: 0,
@@ -503,6 +504,7 @@ mod tests {
                     auth: crate::Auth::new_null(),
                     fh: Bytes::from_static(b"root"),
                     dir: "/".into(),
+                    automatic_readdir: true,
                     dircount: 8192,
                     maxcount: 8192,
                     rsize: 4096,
@@ -769,11 +771,77 @@ mod tests {
         assert!(dialer.dialed().is_empty());
     }
 
+    // These two wire tests assert low-pressure limits on a shared process budget.
+    static LIMIT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn parallel_readdirplus_fits_the_retained_budget_and_recovers_the_full_limit() {
+        use futures::future::join_all;
+        let _guard = LIMIT_TEST.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mux = rpc::StreamMux::connect(listener.local_addr().unwrap(), true)
+            .await
+            .unwrap();
+        let mount = Mount {
+            rpc: rpc::Client::new(mux, None),
+            auth: crate::Auth::new_null(),
+            fh: Bytes::from_static(b"root"),
+            dir: "/".into(),
+            automatic_readdir: true,
+            dircount: 1 << 20,
+            maxcount: 1 << 20,
+            rsize: 1 << 20,
+            wsize: 4096,
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut limits = Vec::new();
+            for count in [64, 1] {
+                let mut requests = Vec::new();
+                for _ in 0..count {
+                    let request = read_record(&mut stream).await.unwrap();
+                    let args = &request[request.len() - 8..];
+                    let max = u32::from_be_bytes(args[4..].try_into().unwrap());
+                    assert_eq!(&args[..4], &args[4..]);
+                    limits.push(max);
+                    requests.push(request);
+                }
+                for request in requests {
+                    let mut body = vec![0; 20];
+                    body.extend_from_slice(&1_u32.to_be_bytes()); // EOF
+                    reply(&mut stream, &request, &body).await.unwrap();
+                }
+            }
+            limits
+        });
+        for count in [64, 1] {
+            let pages =
+                join_all((0..count).map(|_| {
+                    mount.readdirplus_page(mount.getfh(), crate::DirectoryCookie::default())
+                }))
+                .await;
+            assert!(
+                pages
+                    .into_iter()
+                    .all(|p| p.is_ok_and(|p| p.entries.is_empty() && p.eof))
+            );
+        }
+        let limits = server.await.unwrap();
+        // Charge an extra 4 KiB of server overhead on top of each requested size.
+        let bytes: u64 = limits[..64]
+            .iter()
+            .map(|&n| 2 * (u64::from(n) + 8192))
+            .sum();
+        assert!(bytes <= 64 << 20, "parallel page reservations: {bytes}");
+        assert_eq!(limits[64], 1 << 20);
+    }
+
     /// Without `readdir-buffer`, an NFSv3 mount sizes READDIRPLUS `dircount` and `maxcount` from
     /// the FSINFO `rtmax` it negotiated for READ (bounded by the client ceiling); an explicit
     /// `readdir-buffer` is sent as given. Checked on the READDIRPLUS request itself.
     #[tokio::test]
     async fn directory_replies_are_sized_from_fsinfo_rtmax() {
+        let _guard = LIMIT_TEST.lock().await;
         let ceiling = crate::mount::MAX_IO_SIZE;
         for (readdir_buffer, rtmax, expected) in [
             (None, 1 << 20, (1 << 20, 1 << 20)),

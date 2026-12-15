@@ -18,6 +18,7 @@ use super::{
     Mount, READDIRPLUS3args, READDIRPLUS3resok, Result, entryplus3, nfs_fh3, paged_dir_stream,
     post_op_fh3,
 };
+use crate::directory_buffer::automatic_limit;
 use crate::mount::{DirectoryCookie, DirectoryCursor, ReaddirplusPage};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
@@ -83,12 +84,20 @@ impl Mount {
         cookie: u64,
         cookieverf: [u8; 8],
     ) -> Result<READDIRPLUS3resok> {
+        // RFC 1813 §3.3.17: size only the next request. The server's cookie
+        // and verifier remain unchanged. Hold the permit through decoding.
+        let (dircount, maxcount, _permit) = if self.automatic_readdir {
+            let (limit, permit) = automatic_limit(self.maxcount);
+            (limit, limit, permit)
+        } else {
+            (self.dircount, self.maxcount, None)
+        };
         let args = READDIRPLUS3args {
             dir: nfs_fh3 { data: dir_fh },
             cookie,
             cookieverf,
-            dircount: self.dircount,
-            maxcount: self.maxcount,
+            dircount,
+            maxcount,
         };
         self._readdirplus(args).await
     }

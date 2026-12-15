@@ -359,6 +359,7 @@ pub struct Mount {
     pub(crate) auth: Auth,
     pub(crate) fh: Bytes,
     pub(crate) dir: Bytes,
+    pub(crate) automatic_readdir: bool,
     pub(crate) dircount: u32,
     pub(crate) maxcount: u32,
     pub(crate) rsize: u32,
