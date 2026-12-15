@@ -382,12 +382,7 @@ impl Mount {
             loop {
                 let reply = self
                     .rpc
-                    .call_with_data(
-                        request.clone(),
-                        data.clone(),
-                        procedure.replay_policy(),
-                        timeout,
-                    )
+                    .call_with_data(&request, &data, procedure.replay_policy(), timeout)
                     .await?;
                 if reply.get(..4) != Some(10008u32.to_be_bytes().as_slice()) {
                     return Ok(reply);

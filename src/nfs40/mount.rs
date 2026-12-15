@@ -581,9 +581,7 @@ async fn call_with_busy_retry(
     crate::retry::scope(async {
         let budget = crate::retry::current();
         loop {
-            let reply = rpc
-                .call_with_data(request.clone(), data.clone(), replay, timeout)
-                .await?;
+            let reply = rpc.call_with_data(&request, &data, replay, timeout).await?;
             let Some(error) = super::compound::retryable_busy_response(reply.clone(), &request)?
             else {
                 return Ok(reply);
