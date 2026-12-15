@@ -82,22 +82,31 @@ fn decode_directory_reply<E>(
     v: &mut Bytes,
     mut entry: impl FnMut(&mut Bytes) -> Result<E, XdrError>,
 ) -> Result<DirectoryReply<E>, XdrError> {
-    // The directory's own attributes: decoded to reach the entries, not used.
-    post_op_attr::try_from(&mut *v)?;
-    let cookieverf = cookieverf3::try_from(&mut *v)?;
     let mut entries = Vec::new();
-    loop {
-        match v.try_u32()? {
-            0 => break,
-            1 => entries.push(entry(v)?),
-            d => return Err(XdrError::UnknownOptionVariant(d)),
-        }
-    }
-    let eof = v.try_bool()?;
+    let (cookieverf, eof) = visit_directory(v, |v| {
+        entries.push(entry(v)?);
+        Ok(())
+    })?;
     Ok(DirectoryReply {
         cookieverf,
         reply: DirectoryEntries { entries, eof },
     })
+}
+
+fn visit_directory(
+    v: &mut Bytes,
+    mut visit: impl FnMut(&mut Bytes) -> Result<(), XdrError>,
+) -> Result<(cookieverf3<Bytes>, bool), XdrError> {
+    post_op_attr::try_from(&mut *v)?;
+    let verifier = cookieverf3::try_from(&mut *v)?;
+    loop {
+        match v.try_u32()? {
+            0 => break,
+            1 => visit(v)?,
+            d => return Err(XdrError::UnknownOptionVariant(d)),
+        }
+    }
+    Ok((verifier, v.try_bool()?))
 }
 
 impl TryFrom<&mut Bytes> for DirectoryReply<entry3> {
@@ -122,29 +131,75 @@ impl TryFrom<&mut Bytes> for DirectoryReply<entryplus3> {
     type Error = XdrError;
 
     fn try_from(v: &mut Bytes) -> Result<Self, Self::Error> {
-        decode_directory_reply(v, |v| {
-            Ok(entryplus3 {
-                fileid: fileid3::try_from(&mut *v)?,
-                name: filename3(
-                    crate::directory_buffer::decode_name(v)
-                        .map_err(|err| XdrError::Unknown(err.to_string()))?,
-                ),
-                cookie: cookie3::try_from(&mut *v)?,
-                name_attributes: post_op_attr::try_from(&mut *v)?,
-                name_handle: match v.try_u32()? {
-                    0 => post_op_fh3::FALSE,
-                    1 => {
-                        let handle = crate::directory_buffer::decode_opaque(v)
-                            .map_err(|err| XdrError::Unknown(err.to_string()))?;
-                        if handle.len() > 64 {
-                            return Err(XdrError::InvalidLength);
-                        }
-                        post_op_fh3::TRUE(nfs_fh3(handle))
-                    }
-                    d => return Err(XdrError::UnknownOptionVariant(d)),
-                },
-                nextentry: None,
-            })
+        decode_directory_reply(v, decode_plus_entry)
+    }
+}
+
+fn decode_plus_entry(v: &mut Bytes) -> Result<entryplus3, XdrError> {
+    Ok(entryplus3 {
+        fileid: fileid3::try_from(&mut *v)?,
+        name: filename3(
+            crate::directory_buffer::decode_name(v)
+                .map_err(|err| XdrError::Unknown(err.to_string()))?,
+        ),
+        cookie: cookie3::try_from(&mut *v)?,
+        name_attributes: post_op_attr::try_from(&mut *v)?,
+        name_handle: match v.try_u32()? {
+            0 => post_op_fh3::FALSE,
+            1 => {
+                let handle = crate::directory_buffer::decode_opaque(v)
+                    .map_err(|err| XdrError::Unknown(err.to_string()))?;
+                if handle.len() > 64 {
+                    return Err(XdrError::InvalidLength);
+                }
+                post_op_fh3::TRUE(nfs_fh3(handle))
+            }
+            d => return Err(XdrError::UnknownOptionVariant(d)),
+        },
+        nextentry: None,
+    })
+}
+
+// The page API needs only the final cookie. Project each decoded entry before
+// reading the next, without retaining an intermediate array of XDR nodes.
+pub(super) struct ProjectedPage {
+    pub entries: Vec<crate::mount::ReaddirplusEntry>,
+    pub verifier: [u8; 8],
+    pub last: Option<u64>,
+    pub received: usize,
+    pub eof: bool,
+}
+
+impl TryFrom<&mut Bytes> for ProjectedPage {
+    type Error = XdrError;
+
+    fn try_from(v: &mut Bytes) -> Result<Self, Self::Error> {
+        let mut entries = Vec::new();
+        let mut last = None;
+        let mut received = 0;
+        let (verifier, eof) = visit_directory(v, |v| {
+            let node = decode_plus_entry(v)?;
+            received += 1;
+            last = Some(node.cookie.0);
+            if !matches!(node.name.0.as_ref(), b"." | b"..") {
+                if entries.is_empty() {
+                    // Estimate from bytes already received, never a wire count.
+                    entries.reserve((v.len() / 160 + 1).min(8192));
+                }
+                entries.push(super::readdirplus::convert_entry(node).into());
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            entries,
+            verifier: verifier
+                .0
+                .as_ref()
+                .try_into()
+                .map_err(|_| XdrError::InvalidLength)?,
+            last,
+            received,
+            eof,
         })
     }
 }
@@ -251,6 +306,7 @@ mod tests {
     #[test]
     fn a_reply_cut_off_anywhere_is_a_decode_error_never_a_panic() {
         every_cut_fails(&reply(3, true), |v| READDIRPLUS3resok::try_from(v));
+        every_cut_fails(&reply(3, true), |v| ProjectedPage::try_from(v));
         every_cut_fails(&reply(3, false), |v| READDIR3resok::try_from(v));
 
         // LOOKUP3resok: a 5-byte handle (3 bytes of padding), no attributes.

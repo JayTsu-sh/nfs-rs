@@ -493,6 +493,14 @@ impl Mount {
         warn,
         |args: &READDIRPLUS3args| data_timeout(args.maxcount as usize)
     );
+    nfs3_call!(
+        _readdirplus_page,
+        Readdirplus,
+        READDIRPLUS3args,
+        fastxdr::ProjectedPage,
+        warn,
+        |args: &READDIRPLUS3args| data_timeout(args.maxcount as usize)
+    );
     nfs3_call!(_readlink, Readlink, READLINK3args, READLINK3resok);
     nfs3_call!(_remove, Remove, REMOVE3args<'_>, REMOVE3resok);
     nfs3_call!(_rename, Rename, RENAME3args<'_>, RENAME3resok);
