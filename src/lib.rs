@@ -413,6 +413,8 @@ impl std::str::FromStr for MountOptions {
 /// the server to connect back to a local listener, which a dialed stream
 /// cannot provide.
 ///
+/// Version fallback reports the same errors as [`parse_url_and_mount`].
+///
 /// # Example
 ///
 /// ```no_run
@@ -463,6 +465,11 @@ fn export_listing_url(host: &str) -> String {
 /// Parses the specified URL and attempts to mount the relevant NFS export.
 /// Each export path component is percent-decoded once into bytes. Encoded `/`
 /// and NUL are rejected. For example, `%FF` represents the single byte `0xff`.
+///
+/// If every version fails, the last failure carrying transport, server or
+/// recovery evidence is returned intact. Each attempt is logged with its version.
+/// Text-only RPC, invalid input and unsupported-version failures retain their
+/// combined diagnostic when no structured cause is available.
 ///
 /// # Example
 ///
@@ -704,67 +711,38 @@ async fn mount(args: MountArgs) -> Result<Box<dyn Mount>> {
     Err(squash_mount_errors(errs))
 }
 
-/// Extract the inner message from an NfsError without the variant prefix.
-fn nfs_error_msg(err: &NfsError) -> String {
-    match err {
-        NfsError::ServerBusy(error) => error.to_string(),
-        NfsError::Io(e) => e.to_string(),
-        NfsError::Nfs3(c) => c.to_string(),
-        NfsError::Nfs4(c) => c.to_string(),
-        NfsError::LockDenied { .. } => err.to_string(),
-        NfsError::Mount(c) => c.to_string(),
-        NfsError::RpcGarbageArgs => err.to_string(),
-        NfsError::Rpc(s)
-        | NfsError::Xdr(s)
-        | NfsError::Unsupported(s)
-        | NfsError::InvalidInput(s)
-        | NfsError::ClosedResource(s)
-        | NfsError::ModeViolation(s)
-        | NfsError::ClientClosed(s)
-        | NfsError::PositionUncertain(s)
-        | NfsError::LostOpenState(s) => s.clone(),
-        NfsError::FileClose(errors) => errors.first().map_or_else(
-            || "file close completed with errors".to_string(),
-            |failure| format!("file close completed with errors: {}", failure.error),
-        ),
-        NfsError::RdattrError(code) => format!("rdattr_error: nfsstat4 {}", code),
-        NfsError::OperationOutcome(error) => error.to_string(),
-        NfsError::StateRecoveryExhausted(error) => error.to_string(),
-    }
-}
-
-fn squash_mount_errors(errs: Vec<NfsError>) -> NfsError {
-    let mut unsupported_err = "".to_string();
-    let mut errs: Vec<NfsError> = errs
-        .into_iter()
-        .filter_map(|err| {
-            if matches!(&err, NfsError::Unsupported(_)) {
-                let msg = nfs_error_msg(&err);
-                if unsupported_err.is_empty() {
-                    unsupported_err = msg;
-                } else if unsupported_err != msg {
-                    unsupported_err = format!("{unsupported_err} - {msg}");
-                }
-                None
-            } else {
-                Some(err)
-            }
-        })
-        .collect();
-    if errs.is_empty() {
-        return NfsError::Unsupported(unsupported_err);
-    }
-    if errs.len() == 1 && unsupported_err.is_empty() {
+fn squash_mount_errors(mut errs: Vec<NfsError>) -> NfsError {
+    if errs.len() == 1 {
         return errs.remove(0);
     }
-    let mut msg = nfs_error_msg(&errs[0]);
-    for err in &errs[1..] {
-        msg = format!("{} - {}", msg, nfs_error_msg(err));
+    let mut unsupported = String::new();
+    let mut diagnostics = Vec::new();
+    let mut last_cause = None;
+    for error in errs {
+        match error {
+            NfsError::Unsupported(message) => {
+                if unsupported.is_empty() {
+                    unsupported = message;
+                } else if unsupported != message {
+                    unsupported.push_str(" - ");
+                    unsupported.push_str(&message);
+                }
+            }
+            NfsError::Rpc(message) | NfsError::InvalidInput(message) => diagnostics.push(message),
+            // Mirror address fallback while skipping generic negotiation diagnostics.
+            cause => last_cause = Some(cause),
+        }
     }
-    if !unsupported_err.is_empty() {
-        msg = format!("{} - {}", msg, unsupported_err);
+    if let Some(cause) = last_cause {
+        return cause;
     }
-    NfsError::Rpc(msg)
+    if diagnostics.is_empty() {
+        return NfsError::Unsupported(unsupported);
+    }
+    if !unsupported.is_empty() {
+        diagnostics.push(unsupported);
+    }
+    NfsError::Rpc(diagnostics.join(" - "))
 }
 
 #[cfg(test)]
@@ -1108,6 +1086,55 @@ mod tests {
         assert_eq!(args.dirpath.as_ref(), b"/some/export/path");
         assert_eq!((args.uid, args.gid), get_uid_gid());
         assert_eq!(args.readdir_buffer, Some((2048, 4096)));
+    }
+
+    struct UnreachableServer;
+
+    #[async_trait::async_trait]
+    impl Dialer for UnreachableServer {
+        async fn resolve(&self, _: &str, port: u16) -> std::io::Result<Vec<Endpoint>> {
+            Ok(vec![
+                Endpoint::new("first", port),
+                Endpoint::new("last", port),
+            ])
+        }
+
+        async fn dial(&self, endpoint: &Endpoint) -> std::io::Result<BoxedRpcStream> {
+            if endpoint == &Endpoint::new("last", 111) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "dial deadline",
+                ))
+            } else {
+                Err(std::io::ErrorKind::ConnectionRefused.into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn portmap_keeps_last_address_and_transport_error() {
+        let error = list_exports_with("server", std::sync::Arc::new(UnreachableServer))
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, NfsError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut));
+        let message = error.to_string();
+        assert!(message.contains("last:111"));
+        assert!(message.contains("prog=100005 vers=3"));
+        assert!(message.contains("dial deadline"));
+    }
+
+    #[tokio::test]
+    async fn version_fallback_keeps_last_transport_failure() {
+        let options = MountOptions::from_url("nfs://server/export?version=4.1,3").unwrap();
+        let error = mount_with(options, std::sync::Arc::new(UnreachableServer))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.transport_error_kind(),
+            Some(std::io::ErrorKind::TimedOut),
+            "{error}"
+        );
+        assert!(error.to_string().contains("last:111"));
     }
 
     #[tokio::test]

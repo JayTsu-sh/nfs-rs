@@ -581,9 +581,7 @@ async fn call_with_busy_retry(
     crate::retry::scope(async {
         let budget = crate::retry::current();
         loop {
-            let reply = rpc
-                .call_with_data(request.clone(), data.clone(), replay, timeout)
-                .await?;
+            let reply = rpc.call_with_data(&request, &data, replay, timeout).await?;
             let Some(error) = super::compound::retryable_busy_response(reply.clone(), &request)?
             else {
                 return Ok(reply);
@@ -1448,9 +1446,7 @@ impl Mount40 {
         // would, at the 1.25 MB/s floor the other versions assume.
         let timeout = METADATA_TIMEOUT + Duration::from_secs(u64::from(self.maxcount) / 1_250_000);
         let reply = self.activity_call(request, SAFE_REPLAY, timeout).await?;
-        let reply_size = reply.len();
-        let payload = validate_readdir_payload(decode_readdir_response(reply)?, self.maxcount)?;
-        crate::directory_buffer::retain(payload, reply_size)
+        validate_readdir_payload(decode_readdir_response(reply)?, self.maxcount)
     }
 
     async fn query_fattrs(

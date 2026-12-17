@@ -279,7 +279,6 @@ mod tests {
                 data: Bytes::from(data),
             }],
             session_generation: 1,
-            wire_len: 0,
         }
     }
 

@@ -1301,7 +1301,6 @@ pub(crate) struct CompoundResponse {
     pub results: Vec<OpResponse>,
     /// Local session generation that carried this response (zero before publication).
     pub session_generation: u64,
-    pub wire_len: usize,
 }
 
 /// A single operation result: opcode + status + remaining bytes for the caller to decode.
@@ -1316,7 +1315,6 @@ pub(crate) struct OpResponse {
 impl CompoundResponse {
     /// Decode a COMPOUND4res from the RPC response payload.
     pub fn decode(mut buf: Bytes) -> Result<Self> {
-        let wire_len = buf.len();
         if buf.remaining() < 4 {
             return Err(NfsError::Xdr("COMPOUND response too short".to_string()));
         }
@@ -1364,7 +1362,6 @@ impl CompoundResponse {
             status,
             results,
             session_generation: 0,
-            wire_len,
         })
     }
 
