@@ -497,14 +497,16 @@ impl Mount41 {
                 if operation_class != OperationClass::ReadOnly {
                     slot.fence_on_drop();
                 }
-                let response_bytes = if let Some(ref data) = write_data {
-                    self.rpc
-                        .call_with_data(buf.clone(), data.clone(), NFS_REPLAY, timeout)
-                        .await
-                } else {
-                    self.rpc.call(buf.clone(), NFS_REPLAY, timeout).await
-                }
-                .map_err(|error| sent_error(operation_class, &context, error))?;
+                let response_bytes = self
+                    .rpc
+                    .call_with_data(
+                        &buf,
+                        write_data.as_deref().unwrap_or_default(),
+                        NFS_REPLAY,
+                        timeout,
+                    )
+                    .await
+                    .map_err(|error| sent_error(operation_class, &context, error))?;
                 enforce_response_size(&sess, response_bytes.len())
                     .map_err(|error| sent_error(operation_class, &context, error))?;
                 let decoded = CompoundResponse::decode(response_bytes)
@@ -751,8 +753,8 @@ impl Mount41 {
                 let response_bytes = ds
                     .client
                     .call_with_data(
-                        buf.clone(),
-                        write_data.clone().unwrap_or_default(),
+                        &buf,
+                        write_data.as_deref().unwrap_or_default(),
                         NFS_REPLAY,
                         timeout,
                     )

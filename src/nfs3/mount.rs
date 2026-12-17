@@ -769,6 +769,69 @@ mod tests {
         assert!(dialer.dialed().is_empty());
     }
 
+    #[tokio::test]
+    async fn parallel_readdirplus_keeps_negotiated_limits_while_names_remain_live() {
+        use futures::future::join_all;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mux = rpc::StreamMux::connect(listener.local_addr().unwrap(), true)
+            .await
+            .unwrap();
+        let mount = Mount {
+            rpc: rpc::Client::new(mux, None),
+            auth: crate::Auth::new_null(),
+            fh: Bytes::from_static(b"root"),
+            dir: "/".into(),
+            dircount: 1 << 20,
+            maxcount: 1 << 20,
+            rsize: 1 << 20,
+            wsize: 4096,
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut limits = Vec::new();
+            let mut requests = Vec::new();
+            for _ in 0..64 {
+                let request = read_record(&mut stream).await.unwrap();
+                let args = &request[request.len() - 8..];
+                limits.push(args.to_vec());
+                requests.push(request);
+            }
+            // 64 retained replies of over 512 KiB cross the old aggregate charge.
+            let mut body = vec![0; 16]; // status, absent attrs, verifier
+            for id in 1..=2048_u64 {
+                body.extend(1_u32.to_be_bytes());
+                body.extend(id.to_be_bytes());
+                crate::nfs4::compound::xdr_opaque(&mut body, format!("{id:0228}").as_bytes());
+                body.extend(id.to_be_bytes());
+                body.extend([0; 8]); // absent attrs and file handle
+            }
+            body.extend(0_u32.to_be_bytes());
+            body.extend(1_u32.to_be_bytes());
+            for request in requests {
+                reply(&mut stream, &request, &body).await.unwrap();
+            }
+            limits
+        });
+        let pages = join_all(
+            (0..64)
+                .map(|_| mount.readdirplus_page(mount.getfh(), crate::DirectoryCookie::default())),
+        )
+        .await;
+        for args in server.await.unwrap() {
+            assert_eq!(&args[..4], &(1_u32 << 20).to_be_bytes());
+            assert_eq!(&args[4..], &(1_u32 << 20).to_be_bytes());
+        }
+        for page in pages {
+            let page = page.unwrap();
+            assert!(page.eof);
+            assert_eq!(page.entries.len(), 2048);
+            assert_eq!(
+                page.entries[2047].file_name.as_ref(),
+                format!("{:0228}", 2048).as_bytes()
+            );
+        }
+    }
+
     /// Without `readdir-buffer`, an NFSv3 mount sizes READDIRPLUS `dircount` and `maxcount` from
     /// the FSINFO `rtmax` it negotiated for READ (bounded by the client ceiling); an explicit
     /// `readdir-buffer` is sent as given. Checked on the READDIRPLUS request itself.

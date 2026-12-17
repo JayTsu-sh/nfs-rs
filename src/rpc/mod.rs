@@ -19,7 +19,7 @@ pub mod header;
 
 use crate::error::{NfsError, Result};
 use byteorder::{BigEndian, ByteOrder};
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::IoSlice;
@@ -134,7 +134,7 @@ pub(crate) async fn portmap(
     auth: &Auth,
     max_retries: usize,
 ) -> Result<u16> {
-    let mut last_err: Option<(Endpoint, NfsError)> = None;
+    let mut last_err = None;
     for addr in addrs {
         debug!(addr = %addr, prog, vers, "attempting portmapper lookup");
         match portmap_on_addr(dialer, addr, prog, vers, auth, max_retries).await {
@@ -144,18 +144,26 @@ pub(crate) async fn portmap(
             }
             Err(e) => {
                 warn!(addr = %addr, prog, vers, error = %e, "portmapper lookup failed on address");
-                last_err = Some((addr.clone(), e));
+                last_err = Some(e);
             }
         }
     }
-    Err(NfsError::Rpc(format!(
-        "portmapper lookup failed for prog={} vers={}: {}",
-        prog,
-        vers,
-        last_err
-            .map(|(addr, e)| format!("{}: {}", addr, e))
-            .unwrap_or_else(|| "no addresses tried".to_string()),
-    )))
+    // Keep the last endpoint's transport or protocol evidence. A zero GETPORT
+    // reply (RFC 1833, §3.2) is distinct from a failed connection.
+    Err(last_err.unwrap_or_else(|| {
+        NfsError::Rpc(format!(
+            "portmapper lookup failed for prog={prog} vers={vers}: no addresses tried"
+        ))
+    }))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("portmapper connection to {addr} failed for prog={prog} vers={vers}: {source}")]
+struct PortmapDialFailure {
+    addr: Endpoint,
+    prog: u32,
+    vers: u32,
+    source: std::io::Error,
 }
 
 async fn portmap_on_addr(
@@ -166,7 +174,20 @@ async fn portmap_on_addr(
     auth: &Auth,
     max_retries: usize,
 ) -> Result<u16> {
-    let mux = StreamMux::dial(Arc::clone(dialer), addr.clone()).await?;
+    let mux = StreamMux::dial(Arc::clone(dialer), addr.clone())
+        .await
+        .map_err(|error| match error {
+            NfsError::Io(source) => NfsError::Io(std::io::Error::new(
+                source.kind(),
+                PortmapDialFailure {
+                    addr: addr.clone(),
+                    prog,
+                    vers,
+                    source,
+                },
+            )),
+            other => other,
+        })?;
     let client = Client::new(mux, None);
     let result = portmap_calls(&client, prog, vers, auth, max_retries).await;
     let _ = client.shutdown().await;
@@ -1024,6 +1045,23 @@ async fn dispatch_backchannel_call(
 /// are rejected to prevent memory exhaustion from malicious or buggy servers.
 const MAX_RPC_RESPONSE: usize = 4 * 1024 * 1024 + 4096;
 
+// The record marker is the bound. Fill spare capacity directly; a short
+// read must neither expose uninitialised bytes nor eat the next marker.
+async fn read_fragment<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    size: usize,
+) -> Result<()> {
+    buf.reserve(size);
+    let mut fragment = buf.limit(size);
+    while fragment.has_remaining_mut() {
+        if reader.read_buf(&mut fragment).await? == 0 {
+            return Err(NfsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+    }
+    Ok(())
+}
+
 async fn read_one_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u32, Bytes)> {
     let mut hdr = [0u8; 4];
     reader.read_exact(&mut hdr).await?;
@@ -1038,8 +1076,7 @@ async fn read_one_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u32,
     }
 
     let mut buf = BytesMut::with_capacity(sz);
-    buf.resize(sz, 0);
-    reader.read_exact(&mut buf[..sz]).await?;
+    read_fragment(reader, &mut buf, sz).await?;
 
     if !last {
         // Multi-fragment: keep reading until the last fragment.
@@ -1055,9 +1092,7 @@ async fn read_one_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u32,
                     total, MAX_RPC_RESPONSE
                 )));
             }
-            let offset = buf.len();
-            buf.resize(total, 0);
-            reader.read_exact(&mut buf[offset..]).await?;
+            read_fragment(reader, &mut buf, sz).await?;
             if last {
                 break;
             }
@@ -1131,7 +1166,7 @@ impl Client {
         replay_policy: ReplayPolicy,
         timeout: std::time::Duration,
     ) -> Result<Bytes> {
-        self.call_with_data(msg_body, Bytes::new(), replay_policy, timeout)
+        self.call_with_data(&msg_body, &[], replay_policy, timeout)
             .await
     }
 
@@ -1140,8 +1175,8 @@ impl Client {
     /// end); the raw payload bytes and their padding are written to the stream separately.
     pub(crate) async fn call_with_data(
         &self,
-        msg_body: Vec<u8>,
-        data: Bytes,
+        msg_body: &[u8],
+        data: &[u8],
         replay_policy: ReplayPolicy,
         timeout: std::time::Duration,
     ) -> Result<Bytes> {
@@ -1154,20 +1189,14 @@ impl Client {
         msg_body: Vec<u8>,
         timeout: std::time::Duration,
     ) -> Result<Bytes> {
-        self.call_with_data_inner(
-            msg_body,
-            Bytes::new(),
-            ReplayPolicy::ONE_ATTEMPT,
-            timeout,
-            true,
-        )
-        .await
+        self.call_with_data_inner(&msg_body, &[], ReplayPolicy::ONE_ATTEMPT, timeout, true)
+            .await
     }
 
     async fn call_with_data_inner(
         &self,
-        msg_body: Vec<u8>,
-        data: Bytes,
+        msg_body: &[u8],
+        data: &[u8],
         replay_policy: ReplayPolicy,
         timeout: std::time::Duration,
         bypass_readiness: bool,
@@ -1271,8 +1300,8 @@ impl Client {
                     xid,
                     OutgoingRecord {
                         prefix: &prefix,
-                        body: &msg_body,
-                        data: &data,
+                        body: msg_body,
+                        data,
                         padding: data_pad,
                     },
                     timeout.min(
@@ -1634,6 +1663,23 @@ mod tests {
         stream.write_all(payload).await
     }
 
+    // RFC 5531 §11: successive records may share a TCP read.
+    #[tokio::test]
+    async fn fragmented_record_stops_exactly_before_the_next_marker() {
+        let input = [
+            0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 128, 0, 0, 3, 0, 7, 99, 128, 0, 0, 4, 0, 0, 0, 8,
+        ];
+        let mut reader = input.as_slice();
+        let (xid, body) = read_one_response(&mut reader).await.unwrap();
+        assert_eq!(xid, 7);
+        assert_eq!(&body[..], &[0, 0, 0, 7, 99]);
+        assert_eq!(read_one_response(&mut reader).await.unwrap().0, 8);
+        for end in 4..17 {
+            let err = read_one_response(&mut &input[..end]).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+    }
+
     #[tokio::test]
     async fn short_rpc_records_are_rejected_without_panicking() {
         for payload_len in 0..4usize {
@@ -1917,8 +1963,8 @@ mod tests {
         builder.encode_with_header(&Auth::new_null(), crate::nfs41::MinorVersion::V1, &mut body);
         let response = client
             .call_with_data(
-                body,
-                payload.clone(),
+                &body,
+                &payload,
                 ReplayPolicy::byte_identical(2),
                 std::time::Duration::from_millis(20),
             )
@@ -2680,8 +2726,8 @@ mod tests {
         let call = tokio::spawn(async move {
             task_client
                 .call_with_data(
-                    nfs_test_body(),
-                    Bytes::from(vec![1; 16 * 1024 * 1024]),
+                    &nfs_test_body(),
+                    &vec![1; 16 * 1024 * 1024],
                     ReplayPolicy::ONE_ATTEMPT,
                     if cancel {
                         std::time::Duration::from_secs(10)

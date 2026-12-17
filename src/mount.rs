@@ -25,20 +25,13 @@ use std::pin::Pin;
 
 /// Tracks page boundaries without assuming cookies are ordered offsets.
 /// An empty non-EOF page or a repeated boundary must not masquerade as EOF.
+#[derive(Default)]
 pub(crate) struct DirectoryCursor {
     pub cookie: u64,
     pub verifier: [u8; 8],
+    // Only older, nonzero boundaries need storage. A caller-owned page
+    // validates against zero and the current position without allocating.
     seen: HashSet<u64>,
-}
-
-impl Default for DirectoryCursor {
-    fn default() -> Self {
-        Self {
-            cookie: 0,
-            verifier: [0; 8],
-            seen: HashSet::from([0]),
-        }
-    }
 }
 
 impl DirectoryCursor {
@@ -48,7 +41,7 @@ impl DirectoryCursor {
         Self {
             cookie: position.cookie,
             verifier: position.verifier,
-            seen: HashSet::from([0, position.cookie]),
+            seen: HashSet::new(),
         }
     }
 
@@ -60,23 +53,31 @@ impl DirectoryCursor {
     /// unchanged: a cookie must travel with the verifier of the reply that
     /// produced it (RFC 1813 §3.3.16, RFC 7530 §16.24.4, RFC 5661 §18.23.3).
     pub fn page(
-        mut self,
+        &self,
         last_cookie: u64,
         verifier: [u8; 8],
         entries: usize,
         eof: bool,
     ) -> Result<DirectoryCookie> {
-        let requested = DirectoryCookie {
-            cookie: self.cookie,
-            verifier: self.verifier,
-        };
-        self.advance(last_cookie, verifier, entries, eof)?;
+        if (!eof && entries == 0)
+            || (entries > 0
+                && (last_cookie == 0
+                    || last_cookie == self.cookie
+                    || self.seen.contains(&last_cookie)))
+        {
+            return Err(NfsError::Xdr(
+                "READDIR page made no progress or repeated a cookie".into(),
+            ));
+        }
         if entries == 0 {
-            return Ok(requested);
+            return Ok(DirectoryCookie {
+                cookie: self.cookie,
+                verifier: self.verifier,
+            });
         }
         Ok(DirectoryCookie {
-            cookie: self.cookie,
-            verifier: self.verifier,
+            cookie: last_cookie,
+            verifier,
         })
     }
 
@@ -87,13 +88,12 @@ impl DirectoryCursor {
         entries: usize,
         eof: bool,
     ) -> Result<bool> {
-        if (!eof && entries == 0) || (entries > 0 && !self.seen.insert(cookie)) {
-            return Err(NfsError::Xdr(
-                "READDIR page made no progress or repeated a cookie".into(),
-            ));
+        let next = self.page(cookie, verifier, entries, eof)?;
+        if self.cookie != 0 && entries > 0 {
+            self.seen.insert(self.cookie);
         }
-        self.cookie = cookie;
-        self.verifier = verifier;
+        self.cookie = next.cookie;
+        self.verifier = next.verifier;
         Ok(!eof)
     }
 }

@@ -14,6 +14,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+use super::fastxdr::ProjectedPage;
 use super::{
     Mount, READDIRPLUS3args, READDIRPLUS3resok, Result, entryplus3, nfs_fh3, paged_dir_stream,
     post_op_fh3,
@@ -71,9 +72,8 @@ impl Mount {
         dir_fh: Bytes,
         position: DirectoryCookie,
     ) -> Result<ReaddirplusPage> {
-        let res = self
-            .readdirplus_at(dir_fh, position.cookie, position.verifier)
-            .await?;
+        let args = self.page_request(dir_fh, position.cookie, position.verifier);
+        let res = self._readdirplus_page(args).await?;
         into_page(res, position)
     }
 
@@ -83,18 +83,22 @@ impl Mount {
         cookie: u64,
         cookieverf: [u8; 8],
     ) -> Result<READDIRPLUS3resok> {
-        let args = READDIRPLUS3args {
+        let args = self.page_request(dir_fh, cookie, cookieverf);
+        self._readdirplus(args).await
+    }
+
+    fn page_request(&self, dir_fh: Bytes, cookie: u64, cookieverf: [u8; 8]) -> READDIRPLUS3args {
+        READDIRPLUS3args {
             dir: nfs_fh3 { data: dir_fh },
             cookie,
             cookieverf,
             dircount: self.dircount,
             maxcount: self.maxcount,
-        };
-        self._readdirplus(args).await
+        }
     }
 }
 
-fn convert_entry(entry: entryplus3) -> ReaddirplusEntry {
+pub(super) fn convert_entry(entry: entryplus3) -> ReaddirplusEntry {
     ReaddirplusEntry {
         fileid: entry.fileid.0,
         file_name: entry.name.0,
@@ -110,22 +114,18 @@ fn convert_entry(entry: entryplus3) -> ReaddirplusEntry {
 
 /// Converts one reply into a public page. `.` and `..` count toward progress
 /// but are omitted, as in the stream.
-fn into_page(res: READDIRPLUS3resok, position: DirectoryCookie) -> Result<ReaddirplusPage> {
-    let verifier: [u8; 8] = res.cookieverf.0.as_ref().try_into().unwrap_or([0u8; 8]);
-    let mut last_cookie = position.cookie;
-    let mut received = 0usize;
-    let mut entries = Vec::with_capacity(res.reply.entries.len());
-    for node in res.reply.entries {
-        received += 1;
-        last_cookie = node.cookie.0;
-        let name = node.name.0.as_ref();
-        if name != b"." && name != b".." {
-            entries.push(convert_entry(node).into());
-        }
-    }
-    let eof = res.reply.eof;
-    let next = DirectoryCursor::resume(position).page(last_cookie, verifier, received, eof)?;
-    Ok(ReaddirplusPage { entries, next, eof })
+fn into_page(res: ProjectedPage, position: DirectoryCookie) -> Result<ReaddirplusPage> {
+    let next = DirectoryCursor::resume(position).page(
+        res.last.unwrap_or(position.cookie),
+        res.verifier,
+        res.received,
+        res.eof,
+    )?;
+    Ok(ReaddirplusPage {
+        entries: res.entries,
+        next,
+        eof: res.eof,
+    })
 }
 
 #[cfg(test)]
@@ -133,7 +133,7 @@ mod tests {
     use super::*;
     use crate::nfs4::compound::{xdr_opaque, xdr_u32};
 
-    fn reply(verifier: [u8; 8], entries: &[(u64, &[u8])], eof: bool) -> READDIRPLUS3resok {
+    fn reply(verifier: [u8; 8], entries: &[(u64, &[u8])], eof: bool) -> ProjectedPage {
         let mut data = vec![0; 4]; // no directory post-op attrs
         data.extend(verifier);
         for (cookie, name) in entries {
@@ -145,7 +145,7 @@ mod tests {
         }
         xdr_u32(&mut data, 0);
         xdr_u32(&mut data, u32::from(eof));
-        READDIRPLUS3resok::try_from(&mut Bytes::from(data)).unwrap()
+        ProjectedPage::try_from(&mut Bytes::from(data)).unwrap()
     }
 
     fn names(page: &ReaddirplusPage) -> Vec<&[u8]> {
@@ -186,6 +186,7 @@ mod tests {
         )
         .unwrap();
         assert!(dots.entries.is_empty());
+        assert_eq!(dots.entries.capacity(), 0);
         assert_eq!(dots.next.cookie, 2);
 
         // An empty EOF page keeps the requested cookie with its own verifier.

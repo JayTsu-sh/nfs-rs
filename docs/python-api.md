@@ -288,8 +288,8 @@ and contiguous read-only views of immutable bytes or returned names. The
 client encodes text paths as UTF-8. Decode names explicitly for display.
 
 Views from `scandir()` and `scandir_page()` keep their entire reply alive.
-A separate 64 MiB process-wide budget conservatively accounts for retained
-RPC replies. Exhausting it raises `NfsOSError` with `errno=EAGAIN`.
+There is no process-wide limit on retained directory replies. Memory use
+grows with concurrent scans and with the pages kept alive by these views.
 Release entries or explicitly copy individual names that must be stored
 beyond the scan.
 

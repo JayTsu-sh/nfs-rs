@@ -335,10 +335,6 @@ macro_rules! nfs3_call {
             match status {
                 nfsstat3::NFS3_OK => {
                     tracing::trace!(proc = stringify!($proc), "NFS3 call succeeded");
-                    if matches!(procedure, NFSProc3::Readdir | NFSProc3::Readdirplus) {
-                        let reply_size = bytes.len();
-                        bytes = crate::directory_buffer::retain(bytes, reply_size)?;
-                    }
                     <$resok>::try_from(&mut bytes)
                         .map_err(|error| classify_sent_nfs3_error(operation_class, context, NfsError::Xdr(error.to_string())))
                 }
@@ -381,12 +377,7 @@ impl Mount {
             loop {
                 let reply = self
                     .rpc
-                    .call_with_data(
-                        request.clone(),
-                        data.clone(),
-                        procedure.replay_policy(),
-                        timeout,
-                    )
+                    .call_with_data(&request, &data, procedure.replay_policy(), timeout)
                     .await?;
                 if reply.get(..4) != Some(10008u32.to_be_bytes().as_slice()) {
                     return Ok(reply);
@@ -494,6 +485,14 @@ impl Mount {
         Readdirplus,
         READDIRPLUS3args,
         READDIRPLUS3resok,
+        warn,
+        |args: &READDIRPLUS3args| data_timeout(args.maxcount as usize)
+    );
+    nfs3_call!(
+        _readdirplus_page,
+        Readdirplus,
+        READDIRPLUS3args,
+        fastxdr::ProjectedPage,
         warn,
         |args: &READDIRPLUS3args| data_timeout(args.maxcount as usize)
     );
