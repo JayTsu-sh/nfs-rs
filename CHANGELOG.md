@@ -15,6 +15,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- File close errors now expose the first transport error kind and report a
+  disconnect in any phase without changing the recorded operation outcome.
+
 - Portmapper discovery now returns the last address's original error when
   every address fails, preserving transport and protocol error types.
 

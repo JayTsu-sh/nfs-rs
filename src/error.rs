@@ -313,20 +313,34 @@ pub struct FileCloseFailure {
 
 impl NfsError {
     /// The original transport kind, including through an uncertain-operation wrapper.
+    /// For a file close, returns the first transport kind in phase order.
     /// This evidence is separate from whether replaying the logical operation is safe.
     #[must_use]
     pub fn transport_error_kind(&self) -> Option<std::io::ErrorKind> {
         match self {
             Self::Io(error) => Some(error.kind()),
             Self::OperationOutcome(outcome) => outcome.source.transport_error_kind(),
+            Self::FileClose(failures) => failures
+                .iter()
+                .find_map(|failure| failure.error.transport_error_kind()),
             _ => None,
         }
     }
 
     /// Whether the transport has explicitly reported an unusable connection.
+    /// A disconnect in any close phase counts, even after an earlier timeout.
     /// A response timeout alone does not establish connection loss.
     #[must_use]
     pub fn is_connection_lost(&self) -> bool {
+        match self {
+            Self::FileClose(failures) => {
+                return failures
+                    .iter()
+                    .any(|failure| failure.error.is_connection_lost());
+            }
+            Self::OperationOutcome(outcome) => return outcome.source.is_connection_lost(),
+            _ => {}
+        }
         matches!(
             self.transport_error_kind(),
             Some(
@@ -1073,5 +1087,89 @@ mod tests {
             NfsError::Nfs3(crate::nfs3::ErrorCode::NFS3ERR_JUKEBOX),
         ]);
         assert!(!error.is_server_busy());
+    }
+
+    fn phase(operation: &'static str, error: NfsError) -> FileCloseFailure {
+        FileCloseFailure {
+            operation,
+            error: std::sync::Arc::new(error),
+        }
+    }
+
+    fn uncertain(source: NfsError) -> NfsError {
+        NfsError::OperationOutcome(Box::new(OperationOutcomeError::new(
+            OperationOutcome::Uncertain,
+            OperationClass::ReplaySensitive,
+            RecoveryAction::Remount,
+            context(),
+            source,
+        )))
+    }
+
+    #[test]
+    fn file_close_transport_kind_preserves_first_transport_phase() {
+        use std::io::ErrorKind::{BrokenPipe, TimedOut};
+        let error = NfsError::FileClose(vec![
+            phase("write", NfsError::Io(TimedOut.into())),
+            phase(
+                "close",
+                NfsError::transport(RequestTransmission::Sent, NfsError::Io(BrokenPipe.into())),
+            ),
+        ]);
+        assert_eq!(error.transport_error_kind(), Some(TimedOut));
+        assert_eq!(error.request_transmission(), None);
+        let NfsError::FileClose(failures) = error else {
+            unreachable!()
+        };
+        assert_eq!(failures[0].error.transport_error_kind(), Some(TimedOut));
+        assert_eq!(failures[1].error.transport_error_kind(), Some(BrokenPipe));
+        assert_eq!(
+            failures[1].error.request_transmission(),
+            Some(RequestTransmission::Sent)
+        );
+    }
+
+    #[test]
+    fn file_close_disconnect_evidence_inspects_every_phase_under_an_outcome() {
+        use std::io::ErrorKind::{BrokenPipe, TimedOut};
+        let source = NfsError::FileClose(vec![
+            phase("write", NfsError::Io(TimedOut.into())),
+            phase("close", uncertain(NfsError::Io(BrokenPipe.into()))),
+        ]);
+        assert!(source.is_connection_lost());
+        let error = uncertain(source);
+        assert_eq!(error.transport_error_kind(), Some(TimedOut));
+        assert!(error.is_connection_lost());
+        assert!(!error.is_server_busy());
+    }
+
+    #[test]
+    fn file_close_nested_transport_traversal_preserves_protocol_causes() {
+        use std::io::ErrorKind::ConnectionReset;
+        let error = NfsError::FileClose(vec![
+            phase("write", NfsError::Nfs4(crate::Nfs4ErrorCode::NFS4ERR_NOENT)),
+            phase(
+                "close",
+                NfsError::FileClose(vec![phase("close", NfsError::Io(ConnectionReset.into()))]),
+            ),
+        ]);
+        assert_eq!(error.transport_error_kind(), Some(ConnectionReset));
+        assert!(error.is_connection_lost());
+        assert!(!error.is_not_found());
+        assert!(!error.is_exist());
+        let NfsError::FileClose(failures) = error else {
+            unreachable!()
+        };
+        assert!(matches!(
+            failures[0].error.as_ref(),
+            NfsError::Nfs4(crate::Nfs4ErrorCode::NFS4ERR_NOENT)
+        ));
+        let protocol = NfsError::FileClose(vec![phase(
+            "close",
+            NfsError::Nfs4(crate::Nfs4ErrorCode::NFS4ERR_IO),
+        )]);
+        assert_eq!(protocol.transport_error_kind(), None);
+        assert!(!protocol.is_connection_lost());
+        assert_eq!(protocol.request_transmission(), None);
     }
 }
