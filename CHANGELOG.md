@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Rust `Mount::create_new` requires a fresh file on NFSv3 and NFSv4.
+  An existing name is a conflict. Reconcile uncertain results before retrying.
+  Ordinary `create`, path opens and Python modes retain their existing creation semantics.
+
 ### Changed
 
 - Directory replies no longer share a process-wide memory budget. Retaining

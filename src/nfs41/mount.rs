@@ -2023,6 +2023,18 @@ impl crate::Mount for Mount41Wrapper {
         let _operation = self.core.begin_operation()?;
         self.m.create(dir_fh, filename, mode).await
     }
+    async fn create_new(
+        &self,
+        dir_fh: Bytes,
+        filename: &[u8],
+        mode: Option<u32>,
+    ) -> Result<mount::OpenFile> {
+        let _operation = self.core.begin_operation()?;
+        self.m
+            .create_guarded(dir_fh, filename, mode, crate::OPEN_BOTH, false)
+            .await
+    }
+
     async fn create_path(&self, path: &[u8], mode: Option<u32>) -> Result<mount::ObjRes> {
         let _operation = self.core.begin_operation()?;
         self.m.create_path(path, mode).await
@@ -2046,7 +2058,7 @@ impl crate::Mount for Mount41Wrapper {
         let _operation = self.core.begin_operation()?;
         mount::open_path_guarded(self, path, options, |parent, name| async move {
             self.m
-                .create_guarded(parent, name, options.create_mode, options.access)
+                .create_guarded(parent, name, options.create_mode, options.access, true)
                 .await
         })
         .await

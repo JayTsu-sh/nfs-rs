@@ -86,6 +86,18 @@ impl crate::Mount for Mount3 {
         self.m.create(dir_fh, filename, mode).await
     }
 
+    async fn create_new(
+        &self,
+        dir_fh: Bytes,
+        filename: &[u8],
+        mode: Option<u32>,
+    ) -> Result<crate::OpenFile> {
+        self.m
+            .create_guarded(dir_fh, filename, mode)
+            .await
+            .map(crate::OpenFile::from_object)
+    }
+
     async fn create_path(&self, path: &[u8], mode: Option<u32>) -> Result<ObjRes> {
         self.m.create_path(path, mode).await
     }
@@ -489,7 +501,13 @@ mod tests {
         use crate::Mount as _;
         use crate::nfs4::compound::{take_opaque, xdr_opaque};
         use bytes::Buf;
-        for raced in [false, true] {
+        for (raced, exclusive, lost) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, true, true),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let rpc = rpc::Client::new(
                 rpc::StreamMux::connect(listener.local_addr().unwrap(), true)
@@ -512,7 +530,9 @@ mod tests {
             };
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let expected = if raced {
+                let expected = if exclusive {
+                    vec![8]
+                } else if raced {
                     vec![3, 3, 8, 3, 2]
                 } else {
                     vec![3, 3, 8]
@@ -527,7 +547,7 @@ mod tests {
                     let fh = take_opaque(&mut args, "fh").unwrap();
                     assert_eq!(
                         fh.as_ref(),
-                        if index == 0 {
+                        if index == 0 && !exclusive {
                             b"root".as_slice()
                         } else if *procedure == 2 {
                             b"file".as_slice()
@@ -560,6 +580,9 @@ mod tests {
                         assert_eq!(args.get_u32(), 1);
                         assert_eq!(args.get_u32(), 0o666);
                         assert_eq!(args.as_ref(), &[0; 20]); // uid/gid/size/atime/mtime unset
+                        if lost {
+                            return;
+                        }
                         if raced {
                             payload.extend_from_slice(&17u32.to_be_bytes());
                             payload.extend_from_slice(&[0; 8]);
@@ -582,6 +605,23 @@ mod tests {
                 // Keep the fixture connected through the caller's local CLOSE.
                 let _ = read_record(&mut stream).await;
             });
+            if exclusive {
+                let result = mount
+                    .create_new(Bytes::from_static(b"parent"), b"new", Some(0o666))
+                    .await;
+                if raced {
+                    assert!(result.unwrap_err().is_exist());
+                } else if lost {
+                    assert_eq!(
+                        result.unwrap_err().operation_outcome().unwrap().outcome,
+                        crate::OperationOutcome::Uncertain
+                    );
+                } else {
+                    assert_eq!(result.unwrap().object.fh.as_ref(), b"file");
+                }
+                server.abort();
+                continue;
+            }
             let file = mount
                 .open_path_with_options(
                     b"parent/new",

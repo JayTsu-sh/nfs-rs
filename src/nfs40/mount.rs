@@ -779,8 +779,8 @@ impl Mount40 {
                     .setattr(file.file_handle(), None, mode, None, None, None, None, None)
                     .await
                 {
-                    let _ = self.close_stateful(file).await;
-                    return Err(error);
+                    let close = self.close_stateful(file).await.err();
+                    return Err(mount::incomplete_create(self.version(), error, close));
                 }
                 Ok(file)
             }
@@ -868,137 +868,149 @@ impl Mount40 {
                     classify_sent_nfs40_error(class, ctx, error)
                 }
             })?;
-            let mut next_seqid = 1;
-            let mut stateid = opened.stateid;
-            if opened.confirm_required {
-                let request = CompoundBuilder::new("open_confirm")
-                    .putfh(&fh)
-                    .open_confirm(&stateid, next_seqid)
-                    .encode_with_header(&auth);
-                let (class, ctx) = context(
-                    "open_confirm",
-                    owner,
-                    next_seqid,
-                    OperationClass::ReplaySensitive,
-                );
-                let response = rpc
-                    .call(request, ReplayPolicy::ONE_ATTEMPT, METADATA_TIMEOUT)
-                    .await
-                    .map_err(|error| classify_sent_nfs40_error(class, ctx.clone(), error))?;
-                stateid = decode_stateid_response(response, 20, "OPEN_CONFIRM")
-                    .map_err(|error| classify_sent_nfs40_error(class, ctx, error))?;
-                next_seqid += 1;
-            }
-            // OPEN has succeeded on the server. Track it before any follow-up
-            // delegation work so a failed DELEGRETURN remains closeable and
-            // reclaimable instead of becoming an orphaned server-side state.
-            state
-                .register(OwnerLane {
-                    owner,
-                    next_seqid,
-                    stateid,
-                    fh: fh.clone(),
-                    dir_fh: dir_fh.clone(),
-                    name: filename.clone(),
-                    access,
-                    write_verifier: None,
-                    io_fence: Arc::new(tokio::sync::RwLock::new(())),
-                    closing: false,
-                })
-                .await;
-            if callback_state.is_none()
-                && let Some(delegation) = opened.delegation
-            {
-                let (class, ctx) = context(
-                    "delegreturn-after-open",
-                    owner,
-                    next_seqid,
-                    OperationClass::ReplaySensitive,
-                );
-                let returned = rpc
-                    .call(
-                        CompoundBuilder::new("delegreturn")
-                            .putfh(&fh)
-                            .delegreturn(&delegation.stateid)
-                            .encode_with_header(&auth),
-                        ReplayPolicy::ONE_ATTEMPT,
-                        METADATA_TIMEOUT,
-                    )
-                    .await
-                    .map_err(|error| classify_sent_nfs40_error(class, ctx.clone(), error))
-                    .and_then(|response| {
-                        decode_delegreturn_response(response)
-                            .map_err(|error| classify_sent_nfs40_error(class, ctx, error))
-                    });
-                if let Err(error) = returned {
-                    // The OPEN already succeeded, but the caller never receives
-                    // the handle, so no later close() can complete it. Retire
-                    // the lane after a best-effort CLOSE rather than leaving an
-                    // unreachable open for recovery to adopt; whatever the
-                    // CLOSE did not release expires with the lease. The
-                    // finish_stateful path below keeps the lane instead because
-                    // there the open was already published before the lifecycle
-                    // gate rejected it, and the existing contract keeps
-                    // published lanes on non-lost mounts.
-                    close_fresh_open(&rpc, &auth, &fh, &stateid, next_seqid).await;
-                    state.remove(owner, &fh).await;
+            // Once GUARDED OPEN has succeeded, subsequent failures never authorize
+            // another create, including a DELAY returned by OPEN_CONFIRM.
+            let finish = async {
+                let mut next_seqid = 1;
+                let mut stateid = opened.stateid;
+                if opened.confirm_required {
+                    let request = CompoundBuilder::new("open_confirm")
+                        .putfh(&fh)
+                        .open_confirm(&stateid, next_seqid)
+                        .encode_with_header(&auth);
+                    let (class, ctx) = context(
+                        "open_confirm",
+                        owner,
+                        next_seqid,
+                        OperationClass::ReplaySensitive,
+                    );
+                    let response = rpc
+                        .call(request, ReplayPolicy::ONE_ATTEMPT, METADATA_TIMEOUT)
+                        .await
+                        .map_err(|error| classify_sent_nfs40_error(class, ctx.clone(), error))?;
+                    stateid = decode_stateid_response(response, 20, "OPEN_CONFIRM")
+                        .map_err(|error| classify_sent_nfs40_error(class, ctx, error))?;
+                    next_seqid += 1;
+                }
+                // OPEN has succeeded on the server. Track it before any follow-up
+                // delegation work so a failed DELEGRETURN remains closeable and
+                // reclaimable instead of becoming an orphaned server-side state.
+                state
+                    .register(OwnerLane {
+                        owner,
+                        next_seqid,
+                        stateid,
+                        fh: fh.clone(),
+                        dir_fh: dir_fh.clone(),
+                        name: filename.clone(),
+                        access,
+                        write_verifier: None,
+                        io_fence: Arc::new(tokio::sync::RwLock::new(())),
+                        closing: false,
+                    })
+                    .await;
+                if callback_state.is_none()
+                    && let Some(delegation) = opened.delegation
+                {
+                    let (class, ctx) = context(
+                        "delegreturn-after-open",
+                        owner,
+                        next_seqid,
+                        OperationClass::ReplaySensitive,
+                    );
+                    let returned = rpc
+                        .call(
+                            CompoundBuilder::new("delegreturn")
+                                .putfh(&fh)
+                                .delegreturn(&delegation.stateid)
+                                .encode_with_header(&auth),
+                            ReplayPolicy::ONE_ATTEMPT,
+                            METADATA_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|error| classify_sent_nfs40_error(class, ctx.clone(), error))
+                        .and_then(|response| {
+                            decode_delegreturn_response(response)
+                                .map_err(|error| classify_sent_nfs40_error(class, ctx, error))
+                        });
+                    if let Err(error) = returned {
+                        // The OPEN already succeeded, but the caller never receives
+                        // the handle, so no later close() can complete it. Retire
+                        // the lane after a best-effort CLOSE rather than leaving an
+                        // unreachable open for recovery to adopt; whatever the
+                        // CLOSE did not release expires with the lease. The
+                        // finish_stateful path below keeps the lane instead because
+                        // there the open was already published before the lifecycle
+                        // gate rejected it, and the existing contract keeps
+                        // published lanes on non-lost mounts.
+                        close_fresh_open(&rpc, &auth, &fh, &stateid, next_seqid).await;
+                        state.remove(owner, &fh).await;
+                        return Err(error);
+                    }
+                }
+                let delegation_attributes = if callback_state.is_some()
+                    && matches!(
+                        opened.delegation,
+                        Some(DelegationGrant {
+                            kind: DelegationKind::Write,
+                            ..
+                        })
+                    ) {
+                    query_callback_attributes(&rpc, &auth, &fh).await.ok()
+                } else {
+                    None
+                };
+                let publication = lease.publication_guard().await;
+                if let Err(error) = lease.finish_stateful(expected_generation, "open") {
+                    // The lifecycle gate already rejected this open, so release
+                    // the guard before the cleanup RPCs: holding it would delay
+                    // mark_lost() by a full round trip for no benefit.
+                    drop(publication);
+                    // The caller never receives the handle, so the delegation was
+                    // not registered with the callback state. Return it before any
+                    // CLOSE below: an orphaned delegation would otherwise be
+                    // recalled against a stateid the client no longer tracks.
+                    let _ = return_delegation(&rpc, &auth, &fh, opened.delegation).await;
+                    // A lost/rotated mount has already cleared its state maps, so
+                    // the lane published above would be unreachable: release the
+                    // state we just created instead of leaving an orphan open for
+                    // the next recovery pass to adopt. A Suspect or Reconnecting
+                    // mount still owns this open, and removing it would discard the
+                    // only handle that can close it.
+                    if lease.generation() != expected_generation {
+                        close_fresh_open(&rpc, &auth, &fh, &stateid, next_seqid).await;
+                        state.remove(owner, &fh).await;
+                    }
                     return Err(error);
                 }
+                if let (Some(callback_state), Some(delegation)) =
+                    (&callback_state, opened.delegation)
+                {
+                    callback_state.register_delegation(
+                        fh.clone(),
+                        delegation,
+                        expected_generation,
+                        delegation_attributes,
+                    )?;
+                }
+                drop(callback_publication);
+                if let Err(error) = lease.validate_stateful(expected_generation, "open") {
+                    if lease.generation() != expected_generation {
+                        state.remove(owner, &fh).await;
+                    }
+                    return Err(error);
+                }
+                Ok::<_, NfsError>(mount::OpenFile::with_protocol_state(
+                    mount::ObjRes { fh, attr: None },
+                    encode_owner(issuer, owner),
+                ))
             }
-            let delegation_attributes = if callback_state.is_some()
-                && matches!(
-                    opened.delegation,
-                    Some(DelegationGrant {
-                        kind: DelegationKind::Write,
-                        ..
-                    })
-                ) {
-                query_callback_attributes(&rpc, &auth, &fh).await.ok()
+            .await;
+            if guarded {
+                finish.map_err(|error| mount::incomplete_create(NFSVersion::NFSv4p0, error, None))
             } else {
-                None
-            };
-            let publication = lease.publication_guard().await;
-            if let Err(error) = lease.finish_stateful(expected_generation, "open") {
-                // The lifecycle gate already rejected this open, so release
-                // the guard before the cleanup RPCs: holding it would delay
-                // mark_lost() by a full round trip for no benefit.
-                drop(publication);
-                // The caller never receives the handle, so the delegation was
-                // not registered with the callback state. Return it before any
-                // CLOSE below: an orphaned delegation would otherwise be
-                // recalled against a stateid the client no longer tracks.
-                let _ = return_delegation(&rpc, &auth, &fh, opened.delegation).await;
-                // A lost/rotated mount has already cleared its state maps, so
-                // the lane published above would be unreachable: release the
-                // state we just created instead of leaving an orphan open for
-                // the next recovery pass to adopt. A Suspect or Reconnecting
-                // mount still owns this open, and removing it would discard the
-                // only handle that can close it.
-                if lease.generation() != expected_generation {
-                    close_fresh_open(&rpc, &auth, &fh, &stateid, next_seqid).await;
-                    state.remove(owner, &fh).await;
-                }
-                return Err(error);
+                finish
             }
-            if let (Some(callback_state), Some(delegation)) = (&callback_state, opened.delegation) {
-                callback_state.register_delegation(
-                    fh.clone(),
-                    delegation,
-                    expected_generation,
-                    delegation_attributes,
-                )?;
-            }
-            drop(callback_publication);
-            if let Err(error) = lease.validate_stateful(expected_generation, "open") {
-                if lease.generation() != expected_generation {
-                    state.remove(owner, &fh).await;
-                }
-                return Err(error);
-            }
-            Ok::<_, NfsError>(mount::OpenFile::with_protocol_state(
-                mount::ObjRes { fh, attr: None },
-                encode_owner(issuer, owner),
-            ))
         })
         .await
         .map_err(|error| NfsError::Rpc(format!("NFSv4.0 open task failed: {error}")))??;
@@ -2359,6 +2371,16 @@ impl Mount for Mount40 {
             attr: Some(attr),
         })
     }
+    async fn create_new(
+        &self,
+        dir_fh: Bytes,
+        filename: &[u8],
+        mode: Option<u32>,
+    ) -> Result<mount::OpenFile> {
+        self.open_file_with_create(dir_fh, filename, crate::OPEN_BOTH, true, true, mode)
+            .await
+    }
+
     async fn create_path(&self, path: &[u8], mode: Option<u32>) -> Result<mount::ObjRes> {
         let (dir, name) = crate::path_resolution::split_byte_path(path)?;
         let parent = self.lookup_path(dir).await?;
