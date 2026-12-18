@@ -341,6 +341,7 @@ impl Mount41 {
         filename: &[u8],
         mode: Option<u32>,
         access: u32,
+        allow_mode_fallback: bool,
     ) -> Result<mount::OpenFile> {
         crate::path_resolution::validate_leaf(filename)?;
         let access_mode = match access {
@@ -388,7 +389,7 @@ impl Mount41 {
                 .await;
             match result {
                 Err(NfsError::Nfs4(crate::nfs4::fastxdr::nfsstat4::NFS4ERR_ATTRNOTSUPP))
-                    if with_attributes && mode.is_some() =>
+                    if allow_mode_fallback && with_attributes && mode.is_some() =>
                 {
                     // Definite OPEN rejection only; retain GUARDED on the
                     // retry so a competing client cannot have its mode changed.
@@ -405,19 +406,7 @@ impl Mount41 {
             let fh = decode_fh(&mut resp.op_ok(3)?.data.clone())?;
             Ok((stateid, fh))
         })()
-        .map_err(|error| {
-            NfsError::OperationOutcome(Box::new(crate::error::OperationOutcomeError::new(
-                crate::OperationOutcome::Uncertain,
-                crate::OperationClass::ReplaySensitive,
-                crate::RecoveryAction::VerifyThenResume,
-                crate::RequestContext {
-                    operation: "create_guarded".into(),
-                    protocol: self.protocol_version(),
-                    request_id: None,
-                },
-                error,
-            )))
-        })?;
+        .map_err(|error| mount::incomplete_create(self.protocol_version(), error, None))?;
         let (stateid, fh) = state_and_handle;
         self.state
             .register_open(
@@ -425,7 +414,8 @@ impl Mount41 {
                 StateId::from_bytes_at(&stateid, resp.session_generation),
                 access_mode,
             )
-            .await?;
+            .await
+            .map_err(|error| mount::incomplete_create(self.protocol_version(), error, None))?;
         if !self.retain_delegations {
             self.return_unsolicited_delegation(extract_open_delegation(&mut open_data), &fh);
         }
@@ -449,8 +439,12 @@ impl Mount41 {
             Err(error) => {
                 // The file belongs to this successful guarded create. Keep the
                 // namespace entry, but release this operation's OPEN reference.
-                let _ = self.close_file(fh).await;
-                Err(error)
+                let close = self.close_file(fh).await.err();
+                Err(mount::incomplete_create(
+                    self.protocol_version(),
+                    error,
+                    close,
+                ))
             }
         }
     }

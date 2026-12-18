@@ -276,6 +276,38 @@ impl WriteStability {
     }
 }
 
+/// Creation has succeeded on the server, but its handle or final attributes are unavailable.
+pub(crate) fn incomplete_create(
+    protocol: NFSVersion,
+    error: NfsError,
+    close: Option<NfsError>,
+) -> NfsError {
+    let source = match close {
+        Some(close) => NfsError::FileClose(vec![
+            crate::error::FileCloseFailure {
+                operation: "create",
+                error: error.into(),
+            },
+            crate::error::FileCloseFailure {
+                operation: "close",
+                error: close.into(),
+            },
+        ]),
+        None => error,
+    };
+    NfsError::OperationOutcome(Box::new(crate::error::OperationOutcomeError::new(
+        crate::OperationOutcome::Uncertain,
+        crate::OperationClass::ReplaySensitive,
+        crate::RecoveryAction::VerifyThenResume,
+        crate::RequestContext {
+            operation: "create_guarded".into(),
+            protocol,
+            request_id: None,
+        },
+        source,
+    )))
+}
+
 /// Error for a write verifier that changed between WRITE and COMMIT: the
 /// server restarted and the uncommitted data must be rewritten.
 pub(crate) fn write_verifier_changed(protocol: NFSVersion) -> NfsError {
@@ -481,7 +513,9 @@ where
 }
 
 impl OpenFile {
-    pub(crate) fn from_object(object: ObjRes) -> Self {
+    /// Build a handle for a mount whose CLOSE only needs the file handle.
+    #[must_use]
+    pub fn from_object(object: ObjRes) -> Self {
         Self {
             object,
             state: None,
@@ -828,6 +862,18 @@ pub trait Mount: std::fmt::Debug + Send + Sync {
     /// }
     /// ```
     async fn create(&self, dir_fh: Bytes, filename: &[u8], mode: Option<u32>) -> Result<ObjRes>;
+
+    /// Atomically create a new file. An existing name returns EXIST without
+    /// opening or modifying it. On success release the returned handle with
+    /// [`Mount::close_stateful`]. An uncertain outcome requires reconciliation.
+    async fn create_new(
+        &self,
+        _dir_fh: Bytes,
+        _filename: &[u8],
+        _mode: Option<u32>,
+    ) -> Result<crate::OpenFile> {
+        Err(NfsError::Unsupported("guarded creation".into()))
+    }
 
     /// Same as [`Mount::create`] but instead of taking in directory file handle and filename, takes in a path for
     /// which directory file handle is obtained by performing one or more LOOKUP procedures.

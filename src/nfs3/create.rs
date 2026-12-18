@@ -75,7 +75,14 @@ impl Mount {
                 createhow3::UNCHECKED(attributes)
             },
         };
-        self._create(args).await?.into()
+        let object: Result<ObjRes> = self._create(args).await?.into();
+        if guarded {
+            object.map_err(|error| {
+                crate::mount::incomplete_create(crate::NFSVersion::NFSv3, error, None)
+            })
+        } else {
+            object
+        }
     }
 }
 
