@@ -864,16 +864,18 @@ pub(crate) struct Mount41Wrapper {
     m: Arc<Mount41>,
     core: Arc<crate::client_core::ClientCore>,
     issuer: u64,
+    guarded_create_admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl Mount41Wrapper {
-    fn new(mount: Mount41) -> Self {
+    fn new(mount: Mount41, max_requests: usize) -> Self {
         let m = Arc::new(mount);
         let core = crate::client_core::ClientCore::new(m.clone());
         Self {
             m,
             core,
             issuer: NEXT_MOUNT_ISSUER.fetch_add(1, Ordering::Relaxed),
+            guarded_create_admission: Arc::new(tokio::sync::Semaphore::new(max_requests)),
         }
     }
     // Page tasks own admission independently of a retained/unpolled stream.
@@ -1206,7 +1208,10 @@ async fn mount_on_addr(
         writes: Arc::new(super::write_owner::WriteOwner::new(minor_version)),
     };
 
-    Ok(Box::new(Mount41Wrapper::new(m)))
+    Ok(Box::new(Mount41Wrapper::new(
+        m,
+        session.max_requests() as usize,
+    )))
 }
 
 /// Background task that processes recall notifications (delegation + pNFS layout).
@@ -2030,9 +2035,62 @@ impl crate::Mount for Mount41Wrapper {
         mode: Option<u32>,
     ) -> Result<mount::OpenFile> {
         let _operation = self.core.begin_operation()?;
-        self.m
-            .create_guarded(dir_fh, filename, mode, crate::OPEN_BOTH, false)
+        crate::path_resolution::validate_leaf(filename)?;
+        // Bound owned tasks even when callers repeatedly cancel while waiting
+        // for a session slot. Admission itself remains caller-cancellable.
+        let admission = self
+            .guarded_create_admission
+            .clone()
+            .acquire_owned()
             .await
+            .map_err(|_| NfsError::Rpc("guarded create admission closed".into()))?;
+        let filename = filename.to_vec();
+        let mount = self.m.clone();
+        let result = Arc::new(std::sync::Mutex::new(None));
+        let task_result = result.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+
+        // Retain the already-started OPEN through cancellation, so a late
+        // authoritative reply can release its exact stateid. Never issue
+        // another OPEN to guess the state of a cancelled guarded create.
+        self.core.spawn_owned(async move {
+            let _admission = admission;
+            if ready_tx.is_closed() {
+                return;
+            }
+            let created = mount
+                .create_guarded(dir_fh, &filename, mode, crate::OPEN_BOTH, false)
+                .await;
+            *task_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(created);
+            let _ = ready_tx.send(());
+            if ack_rx.await.is_err() {
+                let abandoned = task_result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(Ok(file)) = abandoned
+                    && let Err(error) = mount.close_file(file.object.fh).await
+                {
+                    // StateManager retains the failed CLOSE for the normal
+                    // mount teardown, which reports any unresolved failure.
+                    warn!(?error, "cancelled guarded create CLOSE failed");
+                }
+            }
+        })?;
+
+        ready_rx
+            .await
+            .map_err(|_| NfsError::Rpc("guarded create task ended without a result".into()))?;
+        let created = result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| NfsError::Rpc("guarded create result missing".into()))?;
+        let _ = ack_tx.send(());
+        created
     }
 
     async fn create_path(&self, path: &[u8], mode: Option<u32>) -> Result<mount::ObjRes> {
@@ -2870,7 +2928,7 @@ pub(super) fn test_mount(client: rpc::Client, addr: std::net::SocketAddr) -> Mou
 
 #[cfg(test)]
 pub(super) fn test_wrapper(m: Mount41) -> Mount41Wrapper {
-    Mount41Wrapper::new(m)
+    Mount41Wrapper::new(m, 1)
 }
 
 #[cfg(test)]

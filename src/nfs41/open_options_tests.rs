@@ -489,3 +489,43 @@ async fn create_new_rejects_invalid_names_before_send_and_preserves_lost_reply()
         "{failure:?}"
     );
 }
+
+#[tokio::test]
+async fn cancelled_guarded_create_closes_confirmed_late_open() {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let (closed, close_received) = tokio::sync::oneshot::channel();
+    let mut sent = Some(sent);
+    let mut closed = Some(closed);
+    let (mount, server) = super::test_support::serve_with_reply_hook(
+        move |tag, _| match tag {
+            "create_guarded" => {
+                sent.take().unwrap().send(()).unwrap();
+                opened()
+            }
+            "close" => vec![ok(22, vec![]), ok(4, vec![8; 16])],
+            _ => panic!("unexpected {tag}"),
+        },
+        Some(gate),
+        move |tag| {
+            if tag == "close" {
+                closed.take().unwrap().send(()).unwrap();
+            }
+        },
+    )
+    .await;
+    let mount = super::mount::test_wrapper(mount);
+    let mut request =
+        Box::pin(mount.create_new(Bytes::from_static(b"parent"), b"new", Some(0o600)));
+    tokio::select! {
+        _ = received => {}
+        result = &mut request => panic!("create completed before the gated reply: {result:?}"),
+    }
+    drop(request);
+    release.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), close_received)
+        .await
+        .expect("cancelled create must close the late confirmed OPEN")
+        .unwrap();
+    server.abort();
+}

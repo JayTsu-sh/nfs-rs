@@ -21,6 +21,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Cancelling a Rust NFSv4.1 guarded create now retains ownership of a late
+  confirmed OPEN and releases its reference before mount teardown.
+
 - File close errors now expose the first transport error kind and report a
   disconnect in any phase without changing the recorded operation outcome.
 
