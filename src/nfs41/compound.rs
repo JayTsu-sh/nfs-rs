@@ -200,6 +200,7 @@ pub(crate) struct CompoundBuilder<'a> {
     ops: Vec<EncodedOp<'a>>,
     required_generation: Option<u64>,
     creates_named_attr_dir: bool,
+    guarded_open: bool,
 }
 
 /// A single encoded operation (opcode + pre-serialized args).
@@ -261,6 +262,7 @@ impl<'a> CompoundBuilder<'a> {
             ops: Vec::new(),
             required_generation: None,
             creates_named_attr_dir: false,
+            guarded_open: false,
         }
     }
 
@@ -295,6 +297,7 @@ impl<'a> CompoundBuilder<'a> {
     /// that the original attempt failed.
     pub(crate) fn requires_original_session(&self) -> bool {
         self.creates_named_attr_dir
+            || self.guarded_open
             || self.ops.iter().any(|op| {
                 matches!(
                     op.opcode,
@@ -722,8 +725,13 @@ impl<'a> CompoundBuilder<'a> {
         self
     }
 
+    pub(crate) fn has_guarded_open(&self) -> bool {
+        self.guarded_open
+    }
+
     /// RFC 8881 §18.16.3: a successful GUARDED4 OPEN proves fresh creation.
     pub fn open_guarded(mut self, open_args: &OpenArgs<'a>) -> Self {
+        self.guarded_open = true;
         let mut args = Vec::new();
         open_args.encode_prefix(&mut args, true);
         let offset = args.len();

@@ -484,6 +484,11 @@ impl Mount41 {
             let request_op_count = builder.op_count();
             let operation_class = builder.operation_class();
             let original_session_only = builder.requires_original_session();
+            let replay = if builder.has_guarded_open() {
+                rpc::ReplayPolicy::session_cached(NFS_RETRIES)
+            } else {
+                NFS_REPLAY
+            };
             let context = request_context(tag, &sess, slot.slot_id, seq_id);
             let mut buf = Vec::new();
             builder.encode_with_header(&self.auth, sess.minor_version(), &mut buf);
@@ -502,7 +507,7 @@ impl Mount41 {
                     .call_with_data(
                         &buf,
                         write_data.as_deref().unwrap_or_default(),
-                        NFS_REPLAY,
+                        replay,
                         timeout,
                     )
                     .await
