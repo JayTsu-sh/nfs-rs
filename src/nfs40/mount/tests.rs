@@ -5465,7 +5465,20 @@ async fn guarded_open_options_preserve_access_confirm_and_race_cleanup() {
     use bytes::Buf;
     // New wb / w+b, attribute fallback, concurrent creation, OPEN_CONFIRM,
     // lost create reply, and partial OPEN success followed by GETFH failure.
-    for (access, case) in [(2, 0), (3, 0), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5)] {
+    for (access, case) in [
+        (2, 0),
+        (3, 0),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (2, 4),
+        (2, 5),
+        (3, 6),
+        (3, 7),
+        (3, 8),
+        (3, 9),  // confirm rejected after OPEN
+        (3, 10), // mode not supported
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mount = connected_direct_mount(&listener).await;
         let seen = Arc::new(std::sync::Mutex::new(vec![]));
@@ -5532,11 +5545,11 @@ async fn guarded_open_options_preserve_access_confirm_and_race_cleanup() {
                                 assert!(take_opaque(&mut args, "attrs").unwrap().is_empty());
                             }
                             match case {
-                                1 if creates == 1 => {
+                                1 | 10 if creates == 1 => {
                                     failed_lock_result("create_guarded", 18, 10032)
                                 }
-                                2 => failed_lock_result("create_guarded", 18, 17),
-                                4 => return,
+                                2 | 6 => failed_lock_result("create_guarded", 18, 17),
+                                4 | 7 => return,
                                 5 => {
                                     let mut result = open_result(0, [7; 16], b"file");
                                     // Preserve successful OPEN but replace GETFH success with failure.
@@ -5546,14 +5559,22 @@ async fn guarded_open_options_preserve_access_confirm_and_race_cleanup() {
                                     result[..4].copy_from_slice(&10032u32.to_be_bytes());
                                     result
                                 }
-                                _ => open_result(if case == 3 { 2 } else { 0 }, [7; 16], b"file"),
+                                _ => open_result(
+                                    if matches!(case, 3 | 9) { 2 } else { 0 },
+                                    [7; 16],
+                                    b"file",
+                                ),
                             }
                         }
                     }
                     "open_confirm" => {
-                        assert_eq!(case, 3);
+                        assert!(matches!(case, 3 | 9));
                         assert_eq!(opcode, 20);
-                        compound_result("open_confirm", &[(22, &[]), (20, &[8; 16])])
+                        if case == 9 {
+                            failed_lock_result("open_confirm", 20, 10008)
+                        } else {
+                            compound_result("open_confirm", &[(22, &[]), (20, &[8; 16])])
+                        }
                     }
                     "setattr" => {
                         assert_eq!(opcode, 34);
@@ -5581,11 +5602,39 @@ async fn guarded_open_options_preserve_access_confirm_and_race_cleanup() {
                     _ => panic!("unexpected RPC {tag}"),
                 };
                 reply(&mut stream, &request, &response).await.unwrap();
-                if tag == "close" || (case == 5 && tag == "create_guarded") {
+                if tag == "close"
+                    || (case == 9 && tag == "open_confirm")
+                    || (matches!(case, 5 | 6 | 10) && tag == "create_guarded")
+                {
                     return;
                 }
             }
         });
+        if case >= 6 {
+            let result = mount
+                .create_new(Bytes::from_static(b"parent"), b"new", Some(0o666))
+                .await;
+            match case {
+                6 => assert!(result.unwrap_err().is_exist()),
+                10 => assert!(matches!(
+                    result,
+                    Err(NfsError::Nfs4(
+                        crate::nfs4::Nfs4ErrorCode::NFS4ERR_ATTRNOTSUPP
+                    ))
+                )),
+                7 | 9 => assert_eq!(
+                    result.unwrap_err().operation_outcome().unwrap().outcome,
+                    crate::OperationOutcome::Uncertain
+                ),
+                _ => mount.close_stateful(result.unwrap()).await.unwrap(),
+            }
+            server.await.unwrap();
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                if matches!(case, 8 | 9) { 2 } else { 1 }
+            );
+            continue;
+        }
         let result = mount
             .open_path_with_options(
                 b"parent/new",

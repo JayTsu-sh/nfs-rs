@@ -151,6 +151,7 @@ async fn guarded_create_returns_unsolicited_delegations_even_when_getattr_fails(
                     b"new",
                     Some(0o666),
                     OPEN_WRITE,
+                    true,
                 )
                 .await;
             if fail_getattr {
@@ -388,5 +389,143 @@ async fn invalid_open_options_send_no_rpc() {
             .unwrap_err();
         assert!(matches!(error, crate::NfsError::InvalidInput(_)));
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn create_new_does_not_adopt_a_collision_or_replay_after_open() {
+    for status in [0, 17, 10008, 10032] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let (mount, server) = serve(move |tag, mut args| {
+            recorded.lock().unwrap().push(tag.to_owned());
+            match tag {
+                "create_guarded" => {
+                    putfh(&mut args);
+                    assert_eq!(args.get_u32(), 18);
+                    args.advance(4);
+                    assert_eq!(args.get_u32() & 3, crate::OPEN_BOTH);
+                    args.advance(12);
+                    take_opaque(&mut args, "owner").unwrap();
+                    assert_eq!(args.get_u32(), 1);
+                    assert_eq!(args.get_u32(), 1, "RFC 8881 GUARDED4");
+                    if matches!(status, 17 | 10032) {
+                        return vec![
+                            ok(22, vec![]),
+                            Reply {
+                                opcode: 18,
+                                status,
+                                data: vec![],
+                            },
+                        ];
+                    }
+                    let mut reply = opened();
+                    if status != 0 {
+                        reply[3] = Reply {
+                            opcode: 9,
+                            status,
+                            data: vec![],
+                        };
+                    }
+                    reply
+                }
+                "close" => vec![ok(22, vec![]), ok(4, vec![8; 16])],
+                _ => panic!("unexpected {tag}"),
+            }
+        })
+        .await;
+        let mount = super::mount::test_wrapper(mount);
+        let result = mount
+            .create_new(Bytes::from_static(b"parent"), b"new", Some(0o600))
+            .await;
+        if matches!(status, 17 | 10032) {
+            assert!(matches!(result,Err(crate::NfsError::Nfs4(code)) if code as u32==status));
+            assert_eq!(*seen.lock().unwrap(), ["create_guarded"]);
+        } else {
+            if status == 0 {
+                mount.close_stateful(result.unwrap()).await.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().operation_outcome().unwrap().outcome,
+                    crate::OperationOutcome::Uncertain
+                );
+            }
+            assert_eq!(*seen.lock().unwrap(), ["create_guarded", "close"]);
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn create_new_rejects_invalid_names_before_send_and_preserves_lost_reply() {
+    let (_hold, gate) = tokio::sync::oneshot::channel();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let mut sent = Some(sent);
+    let (mount, server) = super::test_support::serve_v42_with_reply_gate(
+        move |tag, _| {
+            assert_eq!(tag, "create_guarded");
+            sent.take().unwrap().send(()).unwrap();
+            opened()
+        },
+        gate,
+    )
+    .await;
+    let mount = super::mount::test_wrapper(mount);
+    let parent = Bytes::from_static(b"parent");
+    assert!(matches!(
+        mount
+            .create_new(parent.clone(), b"bad/name", Some(0o600))
+            .await,
+        Err(crate::NfsError::InvalidInput(_))
+    ));
+    let disconnect = async move {
+        received.await.unwrap();
+        server.abort();
+    };
+    let (result, ()) = tokio::join!(mount.create_new(parent, b"new", Some(0o600)), disconnect);
+    let failure = result.unwrap_err();
+    assert!(
+        matches!(failure.operation_outcome(),Some(outcome) if outcome.outcome==crate::OperationOutcome::Uncertain),
+        "{failure:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_guarded_create_closes_confirmed_late_open() {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let (closed, close_received) = tokio::sync::oneshot::channel();
+    let mut sent = Some(sent);
+    let mut closed = Some(closed);
+    let (mount, server) = super::test_support::serve_with_reply_hook(
+        move |tag, _| match tag {
+            "create_guarded" => {
+                sent.take().unwrap().send(()).unwrap();
+                opened()
+            }
+            "close" => vec![ok(22, vec![]), ok(4, vec![8; 16])],
+            _ => panic!("unexpected {tag}"),
+        },
+        Some(gate),
+        move |tag| {
+            if tag == "close" {
+                closed.take().unwrap().send(()).unwrap();
+            }
+        },
+    )
+    .await;
+    let mount = super::mount::test_wrapper(mount);
+    let mut request =
+        Box::pin(mount.create_new(Bytes::from_static(b"parent"), b"new", Some(0o600)));
+    tokio::select! {
+        _ = received => {}
+        result = &mut request => panic!("create completed before the gated reply: {result:?}"),
+    }
+    drop(request);
+    release.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), close_received)
+        .await
+        .expect("cancelled create must close the late confirmed OPEN")
+        .unwrap();
     server.abort();
 }

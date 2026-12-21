@@ -60,17 +60,33 @@ const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ReplayPolicy {
     max_attempts: usize,
+    rebind_on_idle_timeout: bool,
 }
 
 impl ReplayPolicy {
-    pub(crate) const ONE_ATTEMPT: Self = Self { max_attempts: 1 };
+    pub(crate) const ONE_ATTEMPT: Self = Self {
+        max_attempts: 1,
+        rebind_on_idle_timeout: false,
+    };
 
     pub(crate) const fn byte_identical(max_attempts: usize) -> Self {
         assert!(
             max_attempts > 1,
             "byte-identical RPC replay requires at least 2 attempts"
         );
-        Self { max_attempts }
+        Self {
+            max_attempts,
+            rebind_on_idle_timeout: false,
+        }
+    }
+
+    /// A session-cached request can recover an authoritative reply on a new
+    /// connection with exactly the same encoded request and session sequence.
+    pub(crate) const fn session_cached(max_attempts: usize) -> Self {
+        Self {
+            rebind_on_idle_timeout: true,
+            ..Self::byte_identical(max_attempts)
+        }
     }
 
     const fn max_attempts(self) -> usize {
@@ -605,6 +621,22 @@ impl StreamMux {
         }
     }
 
+    /// Retire a stalled generation only while no unrelated RPC is pending.
+    /// Admission checks retirement under this same lock.
+    fn retire_if_idle(&self, generation: u64) -> bool {
+        let Ok(pending) = self.pending.lock() else {
+            return false;
+        };
+        if !pending.is_empty()
+            || self.generation() != generation
+            || self.readiness.load(Ordering::Acquire) != CONNECTION_READY
+        {
+            return false;
+        }
+        self.retire(generation);
+        true
+    }
+
     /// Whether `generation` has been retired.
     fn is_retired(&self, generation: u64) -> bool {
         self.retired_generation.load(Ordering::Acquire) > generation
@@ -681,6 +713,15 @@ impl StreamMux {
                         NfsError::Io(std::io::Error::new(
                             std::io::ErrorKind::NotConnected,
                             "RPC connection reader has stopped",
+                        )),
+                    ));
+                }
+                if !send_attempt.bypass_readiness && self.is_retired(self.generation()) {
+                    return Err(NfsError::transport(
+                        crate::RequestTransmission::NotSent,
+                        NfsError::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotConnected,
+                            "RPC connection retired before send",
                         )),
                     ));
                 }
@@ -1207,6 +1248,7 @@ impl Client {
         let max_attempts = replay_policy.max_attempts();
         let mut attempt = 0usize;
         let mut last_error = None;
+        let mut idle_rebound = false;
         let mut disconnect: Option<DisconnectRecovery> = None;
         let mut logical_transmission = crate::RequestTransmission::NotSent;
         let start = tokio::time::Instant::now();
@@ -1391,6 +1433,16 @@ impl Client {
                             last_error = Some(e);
                             continue;
                         }
+                        // A guarded session-cached OPEN may recover its authoritative
+                        // reply on a fresh link. Allow one idle rebind within the
+                        // original call budget, preserving the exact request.
+                        if replay_policy.rebind_on_idle_timeout
+                            && !idle_rebound
+                            && logical_transmission == crate::RequestTransmission::Sent
+                            && mux.retire_if_idle(send_attempt.used_generation)
+                        {
+                            idle_rebound = true;
+                        }
                         // Timeout — server may be slow but connection could still be alive.
                         // Retry without reconnect to avoid killing other in-flight requests.
                         warn!(
@@ -1398,7 +1450,8 @@ impl Client {
                             attempt,
                             max_attempts,
                             error = %e,
-                            "RPC call timed out, retrying without reconnect"
+                            idle_rebound,
+                            "RPC call timed out, retrying exact request"
                         );
                         last_error = Some(e);
                         continue;
@@ -2366,6 +2419,54 @@ mod tests {
             "a request that never reached the socket must not retire the connection"
         );
         client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_cached_timeout_rebinds_and_replays_exact_body() {
+        let dialer = Arc::new(crate::dialer::ScriptedDialer::default());
+        let mut first = dialer.accept();
+        let mut second = dialer.accept();
+        let server = tokio::spawn(async move {
+            let original = read_test_record(&mut first).await.unwrap();
+            let replay = read_test_record(&mut second).await.unwrap();
+            assert_eq!(original[4..], replay[4..]);
+            write_test_rpc_reply(&mut second, BigEndian::read_u32(&replay[..4]), b"ok")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let endpoint = Endpoint::new("nfs.example.internal", 2049);
+        let mux = StreamMux::dial(dialer.clone(), endpoint).await.unwrap();
+        let client = Client::new(Arc::clone(&mux), None);
+        let reply = client
+            .call(
+                nfs_test_body(),
+                ReplayPolicy::session_cached(3),
+                std::time::Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply, Bytes::from_static(b"ok"));
+        assert_eq!(mux.generation(), 1);
+        assert_eq!(dialer.dialed().len(), 2);
+        client.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_does_not_retire_with_another_pending_request() {
+        let dialer = Arc::new(crate::dialer::ScriptedDialer::default());
+        let _connection = dialer.accept();
+        let endpoint = Endpoint::new("nfs.example.internal", 2049);
+        let mux = StreamMux::dial(dialer.clone(), endpoint).await.unwrap();
+        let (tx, _rx) = oneshot::channel();
+        mux.pending.lock().unwrap().insert(11, tx);
+        assert!(!mux.retire_if_idle(0));
+        assert!(!mux.is_retired(0));
+        mux.pending.lock().unwrap().remove(&11);
+        assert!(mux.retire_if_idle(0));
+        assert!(mux.is_retired(0));
+        mux.shutdown().await;
     }
 
     #[tokio::test]

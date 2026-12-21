@@ -37,6 +37,14 @@ still require support from the selected server. See the
 
 The public API is still evolving while the crate is below version 1.0.
 
+Rust callers that need a fresh staging file can use
+`Mount::create_new(parent_fh, name, mode)`. It uses GUARDED (NFSv3) or GUARDED4
+(NFSv4) and returns an EXIST error on collision. Close a successful handle with
+`Mount::close_stateful`. An explicit mode is sent with creation and never deferred
+to a second operation. If the result is uncertain, verify ownership before any further
+mutation. A name alone cannot prove that this attempt created the file.
+Custom mounts default to Unsupported until they implement this operation.
+
 Rust `Attr::nfs4_attributes` records the returned NFSv4 bitmap for common
 attributes 0–63. Check the corresponding bit before treating mode, size or a
 timestamp as available: an omitted field retains its default value, which is
